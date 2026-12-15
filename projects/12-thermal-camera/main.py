@@ -1,6 +1,6 @@
 # Project 12: MLX90640 thermal camera (Pico side)
 #
-# Pimoroni MLX90640 breakout on I2C0: SDA -> GP8, SCL -> GP9, 3-5V -> 3V3 (OUT), GND -> GND
+# Pimoroni MLX90640 breakout: SDA -> GP4, SCL -> GP5, 3-5V -> 3V3 (OUT), GND -> GND
 #
 # The Pico only reads the sensor's raw data and sends it over USB as text lines.
 # viewer.py on the PC turns it into temperatures and shows the picture.
@@ -11,20 +11,22 @@
 # Any other line is a status message for the viewer to display.
 
 import sys
+import machine
 from binascii import hexlify
-from machine import I2C, Pin
+from machine import Pin, SoftI2C
 from select import POLLIN, poll
 from time import sleep_ms, ticks_diff, ticks_ms
 
-SDA_PIN = 8
-SCL_PIN = 9
+SDA_PIN = 4
+SCL_PIN = 5
 I2C_FREQ = 400000
 ADDRESS = 0x33
 
 # 0 = 0.5 Hz, 1 = 1 Hz, 2 = 2 Hz, 3 = 4 Hz, 4 = 8 Hz. Each frame is two
 # subpages, so 4 Hz means 8 messages a second. Higher rates need a faster I2C
 # clock and are less reliable.
-REFRESH_RATE = 3
+REFRESH_RATE = 4
+CPU_FREQ = 250000000 # Overclock from 125 MHz: the software I2C and hex encoding are CPU-bound
 SEND_EEPROM_EVERY = 40 # Subpages between repeats, as a backup to asking for it
 READY_TIMEOUT_MS = 2000
 
@@ -34,7 +36,9 @@ EEPROM_START = 0x2400
 RAM_START = 0x0400
 DATA_READY = 0x0008
 
-i2c = I2C(0, sda=Pin(SDA_PIN), scl=Pin(SCL_PIN), freq=I2C_FREQ)
+# Software I2C: the Pico's hardware I2C returns I/O errors on reads from this sensor
+machine.freq(CPU_FREQ)
+i2c = SoftI2C(sda=Pin(SDA_PIN), scl=Pin(SCL_PIN), freq=I2C_FREQ)
 
 
 def read_bytes(register, words):
@@ -57,7 +61,6 @@ def read_subpage():
     while not read_word(STATUS_REG) & DATA_READY:
         if ticks_diff(ticks_ms(), start) > READY_TIMEOUT_MS:
             raise RuntimeError("Sensor not ready")
-        sleep_ms(2)
 
     for _ in range(5):
         write_word(STATUS_REG, 0x0030)
@@ -69,7 +72,7 @@ def read_subpage():
 
 
 if ADDRESS not in i2c.scan():
-    raise RuntimeError("MLX90640 not found at 0x33: check SDA (GP8), SCL (GP9), power and GND")
+    raise RuntimeError("MLX90640 not found at 0x33: check SDA (GP4), SCL (GP5), power and GND")
 
 control = read_word(CONTROL_REG)
 write_word(CONTROL_REG, (control & 0xFC7F) | (REFRESH_RATE << 7))

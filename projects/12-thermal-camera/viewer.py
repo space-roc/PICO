@@ -24,8 +24,8 @@ from serial.tools import list_ports
 from mlx90640 import EEPROM_WORDS, HEIGHT, PIXELS, WIDTH, MLX90640Calibration
 
 PICO_VENDOR_ID = 0x2E8A
-DEFAULT_MIN_C = 15.0
-DEFAULT_MAX_C = 40.0
+DEFAULT_MIN_C = 20.0
+DEFAULT_MAX_C = 35.0
 BAR_TICK_STEP_C = 5
 REDRAW_MS = 50
 # A stale pixel that differs from its fresh neighbours by this much or more is
@@ -50,10 +50,15 @@ PALETTES = { # Colour stops from cold (0) to hot (1)
     "viridis": [(0.00, (68, 1, 84)), (0.25, (59, 82, 139)), (0.50, (33, 144, 140)),
                 (0.75, (93, 201, 99)), (1.00, (253, 231, 37))],
     "coolwarm": [(0.00, (40, 70, 200)), (0.50, (235, 235, 235)), (1.00, (200, 40, 40))],
+    "predator": [(0.00, (0, 0, 40)), (0.15, (10, 20, 140)), (0.30, (30, 110, 255)),
+                 (0.42, (80, 230, 230)), (0.55, (40, 200, 40)), (0.67, (240, 220, 20)),
+                 (0.80, (240, 50, 30)), (0.90, (255, 140, 150)), (1.00, (255, 255, 235))],
     "whitehot": [(0.00, (0, 0, 0)), (1.00, (255, 255, 255))],
     "blackhot": [(0.00, (255, 255, 255)), (1.00, (0, 0, 0))],
 }
-DEFAULT_PALETTE = "inferno"
+DEFAULT_PALETTE = "predator"
+SMOOTHING = 0.3 # Temporal filter: 1 = off, lower = steadier but laggier
+SMOOTH_JUMP_C = 2.0 # Changes bigger than this (real movement) skip the filter
 
 state = {"temps": [20.0] * PIXELS, "ambient": None, "status": "Starting...",
          "frame": 0, "port": None}
@@ -122,9 +127,22 @@ def reduce_checkerboard(temps, fresh):
     return result
 
 
+def steady(temps, filtered):
+    # Per-pixel noise rises with the refresh rate, so average over time. Large
+    # changes are real movement and are followed straight away.
+    for p in range(PIXELS):
+        diff = temps[p] - filtered[p]
+        if abs(diff) > SMOOTH_JUMP_C:
+            filtered[p] = temps[p]
+        else:
+            filtered[p] += diff * SMOOTHING
+    return list(filtered)
+
+
 def serial_reader(port_name):
     calibration = None
     temps = [20.0] * PIXELS
+    filtered = [20.0] * PIXELS
     while True:
         name = port_name or find_pico_port()
         if name is None:
@@ -163,7 +181,8 @@ def serial_reader(port_name):
                             _, sub_page, control, data = line.split(":", 3)
                             frame = decode_words(data, 832) + [int(control, 16), int(sub_page)]
                             ambient = calibration.update(frame, temps)
-                            publish(reduce_checkerboard(temps, calibration.fresh), ambient)
+                            publish(steady(reduce_checkerboard(temps, calibration.fresh),
+                                           filtered), ambient)
                             set_status("")
                         elif line != "E" and not line.startswith(">>>"):
                             set_status(line)

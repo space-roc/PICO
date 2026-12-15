@@ -15,8 +15,14 @@
 
 import random
 from math import sqrt
+from machine import Pin
 from framebuf import FrameBuffer, MONO_HLSB, RGB565
 from time import sleep_ms, ticks_add, ticks_diff, ticks_ms
+
+try:
+    from rp2 import bootsel_button
+except ImportError:
+    bootsel_button = None
 
 from gc9d01 import BGR, ROTATIONS, SIZE, DualEye
 
@@ -28,12 +34,17 @@ except ImportError:
     print("Wi-Fi config not found")
     wifi_config = None # No Wi-Fi details, so the eyes run without the clock
 
+try:
+    import web_control
+except ImportError:
+    web_control = None
+
 SCK_PIN = 2
 MOSI_PIN = 3 # The LCD's DIN
 DC_PIN = 6
-CS_PINS = (4, 5) # CS1, CS2
-RST_PINS = (7, 8) # RST1, RST2
-BL_PINS = (9, 10) # BL1, BL2
+CS_PINS = (5, 4) # Swapped so the left and right eyes are the right way round
+RST_PINS = (8, 7)
+BL_PINS = (10, 9)
 
 SPI_BAUDRATE = 40_000_000 # Try 20_000_000 if the picture has glitches
 BRIGHTNESS = 1.0 # 0 to 1
@@ -41,19 +52,19 @@ BRIGHTNESS = 1.0 # 0 to 1
 # Which of the four rotations (0 to 3) each screen needs. Waveshare's demo turns
 # the two screens 180 degrees from each other, because of how they are mounted.
 # If an eye is upside down or sideways, change its number.
-ROTATION = (3, 1)
+ROTATION = (1, 3)
 RED_BLUE_SWAPPED = False # Set to True if the orange eyes come out blue
 
 # +1 means the inner (nose) side of this screen's eye is its right edge. If the
 # eyes look cross-eyed or the angry brows slope the wrong way, swap these.
-INNER = (1, -1)
+INNER = (-1, 1)
 
 STARTUP_TEST_MS = 3000 # Show a test screen for this long first (0 to skip)
 FRAME_MS = 15
 MIN_EXPRESSION_MS = 1500
-MAX_EXPRESSION_MS = 4000
+MAX_EXPRESSION_MS = 6000
 SLEEP_CHANCE = 0.08 # Chance that the next expression is a sleep (0 to turn off)
-SLEEP_MS = 30000 # How long a sleep lasts
+SLEEP_MS = 3000 # How long a sleep lasts
 Z_CYCLE_MS = 3000 # Each Z takes this long to float up the screen
 MIN_BLINK_MS = 1500
 MAX_BLINK_MS = 5000
@@ -67,6 +78,10 @@ UTC_OFFSET_HOURS = 0 # Hours ahead of UTC (for example 1 for central Europe)
 UK_DAYLIGHT_SAVING = True # Adds an hour in the UK summer; set False elsewhere
 SYNC_INTERVAL_MIN = 360 # Re-check the time from the internet this often
 SYNC_RETRY_MIN = 10 # Try again this soon if Wi-Fi failed
+WEB_CONTROL = True # Serve a web page for changing the eyes; keeps Wi-Fi on (needs wifi_config.py)
+WEB_PORT = 80
+IP_SHOW_MS = 6000 # How long the web address is shown at start-up
+BRIGHTNESS_STEPS = (10, 25, 50, 75, 100) # Percentages offered on the web page
 
 
 def rgb(red, green, blue):
@@ -82,6 +97,21 @@ IRIS = rgb(255, 150, 0)
 IRIS_RING = rgb(200, 70, 0)
 PUPIL = rgb(25, 0, 0)
 BROW = rgb(255, 120, 0)
+
+# Press BOOTSEL to cycle through these: (eye white, iris, iris ring, pupil, brow)
+COLOUR_SCHEMES = (
+    ("orange", rgb(255, 236, 140), rgb(255, 150, 0), rgb(200, 70, 0), rgb(25, 0, 0), rgb(255, 120, 0)),
+    ("red", rgb(255, 200, 190), rgb(230, 20, 20), rgb(130, 0, 0), rgb(20, 0, 0), rgb(255, 40, 40)),
+    ("green", rgb(220, 255, 190), rgb(30, 200, 40), rgb(0, 110, 20), rgb(0, 20, 0), rgb(40, 230, 60)),
+    ("blue", rgb(200, 230, 255), rgb(30, 110, 255), rgb(10, 50, 160), rgb(0, 0, 30), rgb(60, 140, 255)),
+    ("purple", rgb(240, 210, 255), rgb(170, 50, 230), rgb(90, 20, 140), rgb(20, 0, 30), rgb(190, 80, 255)),
+    ("black", rgb(235, 235, 235), rgb(45, 45, 45), rgb(110, 110, 110), rgb(0, 0, 0), rgb(200, 200, 200)),
+)
+
+
+def set_colour_scheme(index):
+    global EYE_WHITE, IRIS, IRIS_RING, PUPIL, BROW
+    EYE_WHITE, IRIS, IRIS_RING, PUPIL, BROW = COLOUR_SCHEMES[index][1:]
 
 EYE_X = 80
 EYE_Y = 88
@@ -291,8 +321,10 @@ glyph_bits = bytearray(8)
 glyph = FrameBuffer(glyph_bits, 8, 8, MONO_HLSB)
 
 
-def draw_text(text, y, scale, colour=BROW, x=None):
+def draw_text(text, y, scale, colour=None, x=None):
     # The built-in 8x8 font, enlarged; centred on the screen unless x is given
+    if colour is None:
+        colour = BROW
     if x is None:
         x = (SIZE - len(text) * 8 * scale) // 2
     for character in text:
@@ -355,7 +387,72 @@ def render_eyes(lcd, eyes, blink, now=0, sleeping=False):
 
 
 def sync_time():
-    return wifi_time.sync(wifi_config.SSID, wifi_config.PASSWORD)
+    return wifi_time.sync(wifi_config.SSID, wifi_config.PASSWORD, keep_on=WEB_CONTROL)
+
+
+def start_web(lcd):
+    # Start the web server once Wi-Fi is connected, and show its address
+    if not (WEB_CONTROL and web_control):
+        return None
+    address = wifi_time.address()
+    if address is None:
+        return None
+    try:
+        server = web_control.start(WEB_PORT)
+    except OSError as error:
+        print("Web server error:", error)
+        return None
+    print("Web control at http://{}/".format(address))
+    parts = address.split(".")
+    for index in range(2):
+        frame.fill(BLACK)
+        draw_text("WEB", 20, 3)
+        draw_text("{}.{}".format(parts[0], parts[1]), 66, 2)
+        draw_text(".{}.{}".format(parts[2], parts[3]), 96, 2)
+        lcd.show(index, buffer)
+    sleep_ms(IP_SHOW_MS)
+    return server
+
+
+def web_sections(state):
+    auto = state["auto"]
+    return (
+        ("Colour", [(scheme[0], "/set?colour={}".format(index), index == state["scheme"])
+                    for index, scheme in enumerate(COLOUR_SCHEMES)]),
+        ("Brightness", [("{}%".format(percent), "/set?brightness={}".format(percent),
+                         percent == state["brightness"]) for percent in BRIGHTNESS_STEPS]),
+        ("Expression", [("Auto", "/set?auto=1", auto)]
+         + [(item[0], "/set?expr={}".format(index), not auto and item[0] == state["held"])
+            for index, item in enumerate(EXPRESSIONS)]),
+        ("Clock", [("Show clock now", "/set?clock=1", False)] if state["time_set"] else []),
+    )
+
+
+def handle_web(params, state, lcd):
+    try:
+        if "colour" in params:
+            index = int(params["colour"])
+            if 0 <= index < len(COLOUR_SCHEMES):
+                state["scheme"] = index
+                set_colour_scheme(index)
+        if "brightness" in params:
+            percent = max(0, min(100, int(params["brightness"])))
+            state["brightness"] = percent
+            lcd.set_brightness(percent / 100)
+        if "expr" in params:
+            index = int(params["expr"])
+            if 0 <= index < len(EXPRESSIONS):
+                state["auto"] = False
+                state["pending"] = EXPRESSIONS[index]
+                state["held"] = EXPRESSIONS[index][0]
+        if "auto" in params:
+            state["auto"] = True
+            state["auto_now"] = True
+            state["held"] = None
+        if "clock" in params and state["time_set"]:
+            state["clock_now"] = True
+    except ValueError:
+        pass
 
 
 def choose_expression(previous):
@@ -377,7 +474,8 @@ def apply_expression(eyes, expression):
 
 
 def main():
-    bgr = BGR if RED_BLUE_SWAPPED else 0
+    Pin("LED", Pin.OUT).on() # Onboard LED shows the program is running
+    bgr =  BGR if RED_BLUE_SWAPPED else 0
     lcd = DualEye(SCK_PIN, MOSI_PIN, DC_PIN, CS_PINS, RST_PINS, BL_PINS,
                   [ROTATIONS[rotation] | bgr for rotation in ROTATION],
                   SPI_BAUDRATE, BRIGHTNESS)
@@ -392,33 +490,50 @@ def main():
     if SHOW_CLOCK and wifi_config is None:
         show_message(lcd, "NO", "WI-FI", "CONFIG")
         sleep_ms(WIFI_MESSAGE_MS)
-    clock_enabled = SHOW_CLOCK and wifi_config is not None
+    clock_enabled = (SHOW_CLOCK or WEB_CONTROL) and wifi_config is not None
     time_set = False
+    server = None
     if clock_enabled:
         show_message(lcd, "WI-FI", "...")
         time_set = sync_time()
         if time_set:
             show_message(lcd, "WI-FI", "OK")
             sleep_ms(WIFI_MESSAGE_MS)
-            show_clock(lcd, wifi_time.local_time(UTC_OFFSET_HOURS, UK_DAYLIGHT_SAVING))
-            sleep_ms(CLOCK_SHOW_MS)
+            if SHOW_CLOCK:
+                show_clock(lcd, wifi_time.local_time(UTC_OFFSET_HOURS, UK_DAYLIGHT_SAVING))
+                sleep_ms(CLOCK_SHOW_MS)
         else:
             show_message(lcd, "NO", "WI-FI")
             sleep_ms(WIFI_MESSAGE_MS)
+        server = start_web(lcd)
+    state = {"scheme": 0, "auto": True, "auto_now": False, "pending": None, "held": None,
+             "clock_now": False, "time_set": time_set,
+             "brightness": round(BRIGHTNESS * 100)}
     now = ticks_ms()
     next_sync = ticks_add(now, (SYNC_INTERVAL_MIN if time_set else SYNC_RETRY_MIN) * 60000)
     next_clock = ticks_add(now, CLOCK_INTERVAL_S * 1000)
     next_expression = now
     next_blink = ticks_add(now, random.randint(MIN_BLINK_MS, MAX_BLINK_MS))
     blink_frame = len(BLINK_FRAMES)
+    scheme = 0
+    was_pressed = False
 
     while True:
         now = ticks_ms()
         if clock_enabled and ticks_diff(now, next_sync) >= 0:
             time_set = sync_time() or time_set
+            state["time_set"] = time_set
+            if server is None:
+                server = start_web(lcd)
             now = ticks_ms()
             next_sync = ticks_add(now, (SYNC_INTERVAL_MIN if time_set else SYNC_RETRY_MIN) * 60000)
-        if time_set and ticks_diff(now, next_clock) >= 0:
+        if server is not None:
+            web_control.poll(server, lambda params: handle_web(params, state, lcd),
+                             lambda: web_sections(state))
+            scheme = state["scheme"]
+        clock_due = SHOW_CLOCK and ticks_diff(now, next_clock) >= 0
+        if time_set and (clock_due or state["clock_now"]):
+            state["clock_now"] = False
             for blink in BLINK_FRAMES[:2]:
                 render_eyes(lcd, eyes, blink)
                 sleep_ms(FRAME_MS)
@@ -427,8 +542,14 @@ def main():
             now = ticks_ms()
             next_clock = ticks_add(now, CLOCK_INTERVAL_S * 1000)
             blink_frame = 0 # Open the eyes again
-        if ticks_diff(now, next_expression) >= 0:
+        expression = None
+        if state["pending"] is not None:
+            expression = state["pending"]
+            state["pending"] = None
+        elif state["auto"] and (state["auto_now"] or ticks_diff(now, next_expression) >= 0):
+            state["auto_now"] = False
             expression = choose_expression(name)
+        if expression is not None:
             name = expression[0]
             apply_expression(eyes, expression)
             next_expression = ticks_add(
@@ -438,6 +559,13 @@ def main():
         if blink_frame >= len(BLINK_FRAMES) and ticks_diff(now, next_blink) >= 0:
             blink_frame = 0
             next_blink = ticks_add(now, random.randint(MIN_BLINK_MS, MAX_BLINK_MS))
+
+        pressed = bootsel_button is not None and bootsel_button()
+        if pressed and not was_pressed:
+            scheme = (scheme + 1) % len(COLOUR_SCHEMES)
+            state["scheme"] = scheme
+            set_colour_scheme(scheme)
+        was_pressed = pressed
 
         blink = 1.0
         if blink_frame < len(BLINK_FRAMES):

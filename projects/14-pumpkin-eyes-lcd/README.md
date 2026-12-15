@@ -27,16 +27,45 @@ Both screens share the clock, data and DC lines. Each has its own CS, RST and ba
 | BL1 | GP9 | 12 |
 | BL2 | GP10 | 14 |
 
+## Using the Gravity expansion board (DFR0848)
+
+The [DFRobot Gravity expansion board](https://wiki.dfrobot.com/dfr0848/) brings all Pico pins out to female headers. You can keep the existing wiring assignments and run this project's code unchanged; no Gravity library is needed.
+
+1. Disconnect power. Fit the Pico with its male headers pointing down into the board's Pico socket, matching the board's outline and USB orientation. Check that both rows are aligned before pressing it in.
+2. Connect the LCD using jumper wires to the **female breakout headers** listed below. The physical pin numbers in the original table refer to the Pico, not numbered Gravity connectors.
+3. Power the Pico through its USB connector for the initial test, then follow the existing upload and first start-up instructions.
+
+| LCD wire | Gravity board breakout connection |
+|----------|-----------------------------------|
+| VCC | 3V3 (Pico 3V3 OUT) |
+| GND | GND |
+| DIN | GP3 |
+| CLK | GP2 |
+| CS1 | GP4 |
+| CS2 | GP5 |
+| DC | GP6 |
+| RST1 | GP7 |
+| RST2 | GP8 |
+| BL1 | GP9 |
+| BL2 | GP10 |
+
+Use the individual GPIO breakout connections, rather than trying to plug the LCD into a three-pin Gravity sensor port. If using a three-pin port for GP2 or GP3, connect the LCD signal to its **signal** contact only, not its power or ground contact. Supply the LCD from the explicitly labelled **3V3** connection; do not substitute VBUS, VSYS or an unidentified power contact.
+
+Leave the board's **GDI ribbon connector unused**: DFRobot documents it for their dedicated displays, and it is not a direct connector for this Waveshare module. Also leave the dedicated SPI sockets unused for this wiring: the program already uses SPI0 on GP2 (clock) and GP3 (data), regardless of where the expansion board groups its SPI connectors. Keep jumper wires short; if the image glitches, try `SPI_BAUDRATE = 20_000_000`.
+
+The expansion board does not add Wi-Fi or an accelerometer. Keep the Pico 2 W for this project's Wi-Fi clock. The separate [project 14b](../14b-pumpkin-eyes-shake/README.md) adds a shake sensor; that sensor is not required for project 14.
+
 ## Upload
 
 ```powershell
 python -m mpremote connect auto fs cp projects\14-pumpkin-eyes-lcd\gc9d01.py :gc9d01.py
 python -m mpremote connect auto fs cp projects\14-pumpkin-eyes-lcd\wifi_time.py :wifi_time.py
+python -m mpremote connect auto fs cp projects\14-pumpkin-eyes-lcd\web_control.py :web_control.py
 python -m mpremote connect auto fs cp projects\14-pumpkin-eyes-lcd\wifi_config.py :wifi_config.py
 python -m mpremote connect auto fs cp projects\14-pumpkin-eyes-lcd\main.py :main.py + reset
 ```
 
-The Wi-Fi files are only needed for the clock (see below). Without `wifi_config.py` the eyes run on their own.
+The Wi-Fi files are only needed for the clock and web control (see below). Without `wifi_config.py` the eyes run on their own.
 
 ## Clock (Wi-Fi)
 
@@ -46,7 +75,13 @@ When it starts, both screens show "WI-FI ..." while the Pico joins the network a
 2. Copy `wifi_config_example.py` to `wifi_config.py` and put your Wi-Fi name and password in it. Git ignores that file, so the password isn't committed. The Pico only joins 2.4 GHz networks.
 3. Upload as above.
 
-The Pico switches Wi-Fi off after setting the clock, and re-syncs every 6 hours (every 10 minutes until the first success). The pop-ups only start once the time has been set. If Wi-Fi fails, the eyes carry on as normal and it tries again later.
+The Pico re-syncs the clock every 6 hours (every 10 minutes until the first success). With `WEB_CONTROL = True` it keeps Wi-Fi on for the web page; with `WEB_CONTROL = False` it switches Wi-Fi off after each sync. The pop-ups only start once the time has been set. If Wi-Fi fails, the eyes carry on as normal and it tries again later.
+
+## Web control
+
+With `WEB_CONTROL = True` (the default) and a working `wifi_config.py`, the Pico serves a web page on your Wi-Fi network. After "WI-FI OK" both screens show "WEB" and the Pico's address for six seconds (it is also printed to the REPL). On a phone or computer on the same network, open `http://<that address>/`. There is no password, so anyone on your network can use it.
+
+The page has buttons for the eye colour, brightness, an expression (which holds until you press **Auto**, which goes back to random expressions), and **Show clock now**. The BOOTSEL button still cycles the colours. Reload the page to see the current choices.
 
 The time is UTC plus `UTC_OFFSET_HOURS`. `UK_DAYLIGHT_SAVING = True` adds the extra hour from the last Sunday of March to the last Sunday of October. Outside the UK, set it to `False` and use `UTC_OFFSET_HOURS`.
 

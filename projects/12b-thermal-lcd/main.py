@@ -11,6 +11,7 @@
 # Upload both main.py and mlx_calc.py to the Pico.
 
 import gc
+import machine
 import struct
 import micropython
 from array import array
@@ -28,21 +29,30 @@ except ImportError:
 
 SDA_PIN = 4
 SCL_PIN = 5
-I2C_FREQ = 400000
+I2C_FREQ = 1000000 # The MLX90640 supports 1 MHz; 400000 if wiring is flaky
+CPU_FREQ = 250000000 # Overclock from 125 MHz: the temperature maths is CPU-bound
 ADDRESS = 0x33
 
-# 0 = 0.5 Hz, 1 = 1 Hz, 2 = 2 Hz, 3 = 4 Hz, 4 = 8 Hz. Each frame is two
-# subpages, so 2 Hz means 4 pictures a second. If the Pico can't keep up, the
-# picture updates more slowly but still works; lower this to match.
-REFRESH_RATE = 2
+# 0 = 0.5 Hz, 1 = 1 Hz, 2 = 2 Hz, 3 = 4 Hz, 4 = 8 Hz, 5 = 16 Hz, 6 = 32 Hz,
+# 7 = 64 Hz. Each frame is two subpages, so 4 Hz means 8 pictures a second. If
+# the Pico can't keep up, the picture updates more slowly but still works;
+# the sensor then drops subpages, so there's no gain beyond what the printed
+# "ms per picture" allows (1000 / ms = pictures a second).
+REFRESH_RATE = 5
 READY_TIMEOUT_MS = 2000
 
 MIN_C = 15.0 # Bottom of the colour range
-MAX_C = 40.0 # Top of the colour range
+MAX_C = 35.0 # Top of the colour range
 AUTO_RANGE = False # True: use the coldest and hottest pixels in view instead
 AUTO_MIN_SPAN_C = 10.0 # Smallest range used by AUTO_RANGE, so noise isn't stretched
 MIRROR = True # Flip the picture left to right, as project 12's viewer does
-PALETTE = "inferno" # Press BOOTSEL on the Pico to switch to the next one
+SCREEN_ROTATE = 90 # Rotate the picture clockwise: 0, 90, 180 or 270 degrees (90/270 use a portrait picture)
+INTERPOLATE = False # True: smooth between sensor pixels; False: sharp 5x5 blocks
+SHOW_GRID = False # Draw lines between the sensor's pixels (works best with INTERPOLATE = False)
+PALETTE = "predator" # Press BOOTSEL on the Pico to switch to the next one
+DISPLAY_TEST = True # Show known-temperature bands for 3 seconds at startup
+SMOOTHING = 0.3 # Temporal filter: 1 = off, lower = steadier but laggier
+SMOOTH_JUMP_C = 2.0 # Changes bigger than this (real movement) skip the filter
 
 STATUS_REG = 0x8000
 CONTROL_REG = 0x800D
@@ -55,15 +65,16 @@ DATA_READY = 0x0008
 SCREEN_WIDTH = 160
 BUFFER_WIDTH = const(161)
 BUFFER_HEIGHT = 130
-IMAGE_WIDTH = const(160)
-IMAGE_HEIGHT = const(120)
 TEXT_Y = 120
 
-GRID_WIDTH = const(32)
-GRID_HEIGHT = const(24)
+SENSOR_WIDTH = const(32)
+SENSOR_HEIGHT = const(24)
 GRID_MAX = 65280 # Temperatures are scaled to 0..GRID_MAX, which is 255 << 8
 
 PALETTES = { # Colour stops from cold (0) to hot (1)
+       "predator": [(0.00, (0, 0, 40)), (0.15, (10, 20, 140)), (0.30, (30, 110, 255)),
+                 (0.42, (80, 230, 230)), (0.55, (40, 200, 40)), (0.67, (240, 220, 20)),
+                 (0.80, (240, 50, 30)), (0.90, (255, 140, 150)), (1.00, (255, 255, 235))],
     "inferno": [(0.00, (0, 0, 4)), (0.15, (40, 11, 84)), (0.30, (101, 21, 110)),
                 (0.45, (159, 42, 99)), (0.60, (212, 72, 66)), (0.75, (245, 125, 21)),
                 (0.90, (250, 193, 39)), (1.00, (252, 255, 164))],
@@ -85,13 +96,14 @@ def lcd_color(rgb565):
 
 BLACK = 0x0000
 WHITE = 0xFFFF
+GRID_COLOUR = lcd_color(0x4208) # Dark grey
 
 
 class PicoLCD18(FrameBuffer):
     def __init__(self):
         self.spi = SPI(
             1,
-            baudrate=10_000_000,
+            baudrate=40_000_000,
             polarity=0,
             phase=0,
             sck=Pin(10),
@@ -180,15 +192,15 @@ def build_palette(name):
     return palette
 
 
-def axis_map(size, out_size, mirror):
+def axis_map(size, out_size):
     # For each output pixel: the two source pixels to blend, and how much (0-255)
-    # of the second one to use.
+    # of the second one to use. Without INTERPOLATE it just picks the nearest one.
     mapping = array("H")
     for out in range(out_size):
         position = (out + 0.5) * size / out_size - 0.5
-        if mirror:
-            position = size - 1 - position
         position = min(max(position, 0), size - 1)
+        if not INTERPOLATE:
+            position = int(position + 0.5)
         low = int(position)
         mapping.append(low)
         mapping.append(min(low + 1, size - 1))
@@ -196,13 +208,35 @@ def axis_map(size, out_size, mirror):
     return mapping
 
 
+def rotation_order(rotate, mirror):
+    # For each pixel of the displayed (rotated, mirrored) grid: which sensor pixel it shows.
+    if rotate % 180:
+        width, height = SENSOR_HEIGHT, SENSOR_WIDTH
+    else:
+        width, height = SENSOR_WIDTH, SENSOR_HEIGHT
+    order = array("H")
+    for dy in range(height):
+        for dx in range(width):
+            x = width - 1 - dx if mirror else dx
+            if rotate == 0:
+                sx, sy = x, dy
+            elif rotate == 90:
+                sx, sy = dy, SENSOR_HEIGHT - 1 - x
+            elif rotate == 180:
+                sx, sy = SENSOR_WIDTH - 1 - x, SENSOR_HEIGHT - 1 - dy
+            else:
+                sx, sy = SENSOR_WIDTH - 1 - dy, x
+            order.append(sy * SENSOR_WIDTH + sx)
+    return order
+
+
 @micropython.viper
-def blend_rows(grid: ptr16, xmap: ptr16, rows: ptr16):
-    # Stretch each of the 24 sensor rows from 32 to 160 pixels.
-    for row in range(GRID_HEIGHT):
-        source = row * GRID_WIDTH
-        target = row * IMAGE_WIDTH
-        for x in range(IMAGE_WIDTH):
+def blend_rows(grid: ptr16, xmap: ptr16, rows: ptr16, gw: int, gh: int, iw: int):
+    # Stretch each grid row to the picture width.
+    for row in range(gh):
+        source = row * gw
+        target = row * iw
+        for x in range(iw):
             m = x * 3
             a = int(grid[source + int(xmap[m])])
             b = int(grid[source + int(xmap[m + 1])])
@@ -211,16 +245,16 @@ def blend_rows(grid: ptr16, xmap: ptr16, rows: ptr16):
 
 
 @micropython.viper
-def blend_columns(rows: ptr16, ymap: ptr16, palette: ptr16, out: ptr16):
-    # Blend between those rows to get all 120, and colour each pixel.
-    for y in range(IMAGE_HEIGHT):
+def blend_columns(rows: ptr16, ymap: ptr16, palette: ptr16, out: ptr16, iw: int, ih: int):
+    # Blend between those rows to get the full height, and colour each pixel.
+    for y in range(ih):
         m = y * 3
-        top = int(ymap[m]) * IMAGE_WIDTH
-        bottom = int(ymap[m + 1]) * IMAGE_WIDTH
+        top = int(ymap[m]) * iw
+        bottom = int(ymap[m + 1]) * iw
         f = int(ymap[m + 2])
         g = 256 - f
         target = y * BUFFER_WIDTH
-        for x in range(IMAGE_WIDTH):
+        for x in range(iw):
             v = (int(rows[top + x]) * g + int(rows[bottom + x]) * f + 32768) >> 16
             out[target + x] = palette[v]
 
@@ -253,7 +287,6 @@ class Camera:
         while not self.read_word(STATUS_REG) & DATA_READY:
             if ticks_diff(ticks_ms(), start) > READY_TIMEOUT_MS:
                 raise RuntimeError("Sensor not ready")
-            sleep_ms(2)
 
         for _ in range(5):
             self.write_word(STATUS_REG, 0x0030)
@@ -271,16 +304,52 @@ class Picture:
         self.names = list(PALETTES)
         self.palette_name = PALETTE
         self.palette = build_palette(PALETTE)
-        self.xmap = axis_map(GRID_WIDTH, IMAGE_WIDTH, MIRROR)
-        self.ymap = axis_map(GRID_HEIGHT, IMAGE_HEIGHT, False)
+        if SCREEN_ROTATE not in (0, 90, 180, 270):
+            raise ValueError("SCREEN_ROTATE must be 0, 90, 180 or 270")
+        self.portrait = SCREEN_ROTATE % 180 != 0
+        # Portrait fits the 128-pixel screen height with 4x4 blocks; landscape uses 5x5.
+        self.cell = 4 if self.portrait else 5
+        self.gw = SENSOR_HEIGHT if self.portrait else SENSOR_WIDTH
+        self.gh = SENSOR_WIDTH if self.portrait else SENSOR_HEIGHT
+        self.iw = self.gw * self.cell
+        self.ih = self.gh * self.cell
+        self.order = rotation_order(SCREEN_ROTATE, MIRROR)
+        self.xmap = axis_map(self.gw, self.iw)
+        self.ymap = axis_map(self.gh, self.ih)
         self.grid = array("H", [0] * PIXELS)
-        self.rows = array("H", [0] * (GRID_HEIGHT * IMAGE_WIDTH))
-        self.centre = (GRID_HEIGHT // 2) * GRID_WIDTH + (GRID_WIDTH // 2 - (1 if MIRROR else 0))
+        self.rows = array("H", [0] * (self.gh * self.iw))
+        self.centre = self.order[(self.gh // 2) * self.gw + self.gw // 2]
 
     def next_palette(self):
         index = (self.names.index(self.palette_name) + 1) % len(self.names)
         self.palette_name = self.names[index]
         self.palette = build_palette(self.palette_name)
+
+    def test_display(self):
+        # Exercise the same temperature scaling and Viper renderer as live data.
+        # Bottom swatches bypass that renderer, using FrameBuffer directly.
+        temperatures = (MIN_C, (MIN_C + MAX_C) / 2, MAX_C)
+        sample = array("f", [0.0] * PIXELS)
+        for p in range(PIXELS):
+            band = (p % self.gw) * 3 // self.gw
+            sample[self.order[p]] = temperatures[band]
+        self.draw(sample)
+        for band, index in enumerate((0, 128, 255)):
+            x0 = band * self.iw // 3
+            x1 = (band + 1) * self.iw // 3
+            # Check a pixel away from the crosshair before drawing the reference.
+            x = (x0 + x1) // 2
+            offset = (8 * BUFFER_WIDTH + x) * 2
+            actual = self.display.buffer[offset] | (self.display.buffer[offset + 1] << 8)
+            expected = self.palette[index]
+            print("Display test {}C: pixel={:04x} expected={:04x} {}".format(
+                temperatures[band], actual, expected,
+                "OK" if actual == expected else "MISMATCH"))
+            self.display.fill_rect(x0, self.ih - 16, x1 - x0, 16, expected)
+        self.display.text("TEST", 0, 0, WHITE)
+        self.display.show()
+        sleep_ms(3000)
+        self.display.fill(BLACK)
 
     def draw(self, temps):
         low, high = MIN_C, MAX_C
@@ -291,22 +360,48 @@ class Picture:
 
         grid = self.grid
         factor = GRID_MAX / (high - low)
+        order = self.order
         for p in range(PIXELS):
-            value = int((temps[p] - low) * factor + 0.5)
+            value = int((temps[order[p]] - low) * factor + 0.5)
             grid[p] = 0 if value < 0 else GRID_MAX if value > GRID_MAX else value
 
-        blend_rows(grid, self.xmap, self.rows)
-        blend_columns(self.rows, self.ymap, self.palette, self.display.buffer)
+        iw, ih, cell = self.iw, self.ih, self.cell
+        blend_rows(grid, self.xmap, self.rows, self.gw, self.gh, iw)
+        blend_columns(self.rows, self.ymap, self.palette, self.display.buffer, iw, ih)
+
+        # Optional grid marking the edges of each sensor pixel.
+        display = self.display
+        if SHOW_GRID:
+            for x in range(cell, iw, cell):
+                display.vline(x, 0, ih, GRID_COLOUR)
+            for y in range(cell, ih, cell):
+                display.hline(0, y, iw, GRID_COLOUR)
 
         # Crosshair at the centre of the picture, and the temperatures.
-        display = self.display
-        cx, cy = IMAGE_WIDTH // 2, IMAGE_HEIGHT // 2
+        cx, cy = iw // 2, ih // 2
         display.hline(cx - 6, cy, 13, WHITE)
         display.vline(cx, cy - 6, 13, WHITE)
-        display.fill_rect(0, TEXT_Y, SCREEN_WIDTH, 8, BLACK)
-        display.text("C{:.1f} H{:.1f} L{:.1f}".format(temps[self.centre], hottest, coldest),
-                     0, TEXT_Y, WHITE)
+        if self.portrait:
+            display.fill_rect(iw, 0, SCREEN_WIDTH - iw, BUFFER_HEIGHT, BLACK)
+            display.text("C{:.1f}".format(temps[self.centre]), iw + 2, 4, WHITE)
+            display.text("H{:.1f}".format(hottest), iw + 2, 20, WHITE)
+            display.text("L{:.1f}".format(coldest), iw + 2, 36, WHITE)
+        else:
+            display.fill_rect(0, TEXT_Y, SCREEN_WIDTH, 8, BLACK)
+            display.text("C{:.1f} H{:.1f} L{:.1f}".format(temps[self.centre], hottest, coldest),
+                         0, TEXT_Y, WHITE)
         display.show()
+
+
+def steady(shown, filtered):
+    # Per-pixel noise rises with the refresh rate, so average over time. Large
+    # changes are real movement and are followed straight away.
+    for p in range(PIXELS):
+        diff = shown[p] - filtered[p]
+        if diff > SMOOTH_JUMP_C or diff < -SMOOTH_JUMP_C:
+            filtered[p] = shown[p]
+        else:
+            filtered[p] += diff * SMOOTHING
 
 
 def start_camera(display):
@@ -322,14 +417,18 @@ def start_camera(display):
 
 
 def main():
+    machine.freq(CPU_FREQ)
     display = PicoLCD18()
     display.message("Thermal camera", "Starting...")
     camera, calibration = start_camera(display)
     gc.collect()
 
     picture = Picture(display)
+    if DISPLAY_TEST:
+        picture.test_display()
     temps = array("f", [20.0] * PIXELS)
     shown = array("f", temps)
+    filtered = array("f", temps)
     was_pressed = False
 
     print("MLX90640 found. Showing frames...")
@@ -347,14 +446,14 @@ def main():
             continue # Corrupt data: wait for the next subpage
 
         smooth_stale(temps, calibration.fresh, shown)
-        picture.draw(shown)
+        steady(shown, filtered)
+        picture.draw(filtered)
 
         pressed = bootsel_button is not None and bootsel_button()
         if pressed and not was_pressed:
             picture.next_palette()
         was_pressed = pressed
 
-        gc.collect()
         print("{} ms per picture".format(ticks_diff(ticks_ms(), started)))
 
 

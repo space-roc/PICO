@@ -6,12 +6,16 @@ import time
 from time import sleep_ms, ticks_diff, ticks_ms
 
 
-def sync(ssid, password, connect_timeout_ms=15000):
-    """Connect to Wi-Fi, set the clock (in UTC) from the internet, then switch Wi-Fi off.
+def sync(ssid, password, connect_timeout_ms=15000, keep_on=False):
+    """Connect to Wi-Fi and set the clock (in UTC) from the internet.
 
-    Returns True if the clock was set."""
+    Wi-Fi is switched off afterwards unless keep_on is True. Returns True if the clock was set."""
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
+    try:
+        wlan.config(pm=network.WLAN.PM_NONE) # Power saving makes the web page slow to respond
+    except (AttributeError, ValueError, OSError):
+        pass
     try:
         if not wlan.isconnected():
             wlan.connect(ssid, password)
@@ -31,8 +35,17 @@ def sync(ssid, password, connect_timeout_ms=15000):
         print("Wi-Fi: could not reach the time server")
         return False
     finally:
-        wlan.disconnect()
-        wlan.active(False)
+        if not keep_on:
+            wlan.disconnect()
+            wlan.active(False)
+
+
+def address():
+    """The Pico's IP address on the Wi-Fi network, or None if not connected."""
+    wlan = network.WLAN(network.STA_IF)
+    if wlan.active() and wlan.isconnected():
+        return wlan.ifconfig()[0]
+    return None
 
 
 def _last_sunday(year, month):

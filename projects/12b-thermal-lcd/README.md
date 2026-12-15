@@ -1,4 +1,4 @@
-# Project 13b: Stand-alone thermal camera on the Pico-LCD-1.8
+# Project 12b: Stand-alone thermal camera on the Pico-LCD-1.8
 
 A live thermal image from the
 [Pimoroni MLX90640 breakout](https://shop.pimoroni.com/products/mlx90640-thermal-camera-breakout?variant=12549161746515)
@@ -75,19 +75,20 @@ on VSYS, and the camera runs from the Pico's 3V3 output, so both are powered.
 Both files are needed on the Pico. From the repository root:
 
 ```powershell
-python -m mpremote connect auto fs cp projects\13b-thermal-lcd\mlx_calc.py :mlx_calc.py
-python -m mpremote connect auto fs cp projects\13b-thermal-lcd\main.py :main.py + reset
+python -m mpremote connect auto fs cp projects\12b-thermal-lcd\mlx_calc.py :mlx_calc.py
+python -m mpremote connect auto fs cp projects\12b-thermal-lcd\main.py :main.py + reset
 ```
 
 To try it first without saving, upload `mlx_calc.py` as above, then run
-`python -m mpremote connect auto run projects\13b-thermal-lcd\main.py`. That
+`python -m mpremote connect auto run projects\12b-thermal-lcd\main.py`. That
 also prints any error and the time taken per picture. Close Thonny and other
 programs using the Pico's serial port first.
 
 ## What you see
 
 The picture is 160x120 on the 160x128 screen: each sensor pixel (the sensor is
-32x24) is smoothed up to 5x5 screen pixels, as in project 12's viewer. A white
+32x24) is shown as a sharp 5x5 block of screen pixels, with no smoothing (set
+`INTERPOLATE = True` for the smoothed look of project 12's viewer). A white
 crosshair marks the centre. The line underneath shows the temperature at the
 centre, then the hottest and coldest pixels in view:
 
@@ -109,6 +110,8 @@ Edit these at the top of `main.py` and upload again:
 | `AUTO_RANGE` | `False` | `True` stretches the colours over the coldest to hottest pixel in view (at least `AUTO_MIN_SPAN_C` = 10 °C wide). The colours then no longer mean fixed temperatures |
 | `PALETTE` | `"inferno"` | Starting palette: `inferno`, `iron`, `rainbow`, `viridis`, `whitehot`, `blackhot` |
 | `MIRROR` | `True` | Flip the picture left to right, like a mirror (as in project 12) |
+| `INTERPOLATE` | `False` | `False` shows sharp 5x5 blocks, one per sensor pixel. `True` smooths between pixels, which looks softer because the sensor is only 32x24 |
+| `SHOW_GRID` | `True` | Draws dark grey lines between the sensor's pixels (every 5 screen pixels), so you can see them |
 | `REFRESH_RATE` | `2` | Sensor rate: 0 = 0.5 Hz, 1 = 1 Hz, 2 = 2 Hz, 3 = 4 Hz, 4 = 8 Hz |
 | `SDA_PIN`, `SCL_PIN` | 4, 5 | The camera's I2C pins |
 
@@ -141,6 +144,17 @@ computer. If the picture feels laggy or half of it looks out of date, set
 can use them. A Pico 2 is noticeably quicker.
 
 ## Troubleshooting
+
+- **Image is black even though C is inside the colour range:** with
+  `DISPLAY_TEST = True`, startup shows three known-temperature bands for three
+  seconds. With the current 10 to 30 C range and predator palette, these are
+  dark blue, green/cyan and pale yellow, from left to right. Each band should
+  match its bottom reference swatch, which bypasses the thermal renderer.
+  The serial console prints `OK` or `MISMATCH` for each band. If the bottom
+  swatches have colour but the bands do not, the thermal rendering path is
+  failing. If both are black despite `OK`, investigate the LCD output or
+  whether the updated file is actually running. Set `DISPLAY_TEST = False`
+  to skip this diagnostic once resolved. Use `AUTO_RANGE = False` for this test.
 
 - **"MLX90640 not found" on the screen:** check SDA (GP4) and SCL (GP5) aren't
   swapped, and the 3.3 V and GND wires. The Pico retries every second.

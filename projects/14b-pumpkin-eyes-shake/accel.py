@@ -1,8 +1,9 @@
-# Driver for the DFRobot Gravity I2C LIS2DW12 accelerometer (SEN0409).
+# Driver for the DFRobot Gravity I2C LIS2DW12 accelerometer (chip ID 0x44).
 
 from struct import unpack
+from time import sleep_ms
 
-ADDRESS = 0x19 # 0x18 if the board's address switch is set the other way
+ADDRESS = 0x19 # 0x18 if the sensor's address switch is set the other way
 
 _WHO_AM_I = 0x0F
 _CTRL1 = 0x20
@@ -29,6 +30,7 @@ class Accelerometer:
         i2c.writeto_mem(address, _CTRL2, b"\x0C") # Block data update, auto-increment
         i2c.writeto_mem(address, _CTRL6, bytes((ctrl6,)))
         i2c.writeto_mem(address, _CTRL1, b"\x54") # 100 Hz, high performance
+        sleep_ms(50) # Let the first sample arrive; it reads 0 until then
 
     def read(self):
         """Return (x, y, z) acceleration in g."""

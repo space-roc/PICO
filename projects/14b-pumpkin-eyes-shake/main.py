@@ -1,44 +1,51 @@
 # Project 14b: Pumpkin eyes that jiggle when shaken
 #
-# Project 14 plus a DFRobot LIS2DW12 accelerometer. Shake it hard enough and the
-# eyes jiggle around independently; when the shaking stops they calm down.
+# Project 14 (blinking, expressions, Wi-Fi clock) plus a DFRobot H3LIS200DL
+# accelerometer. Shake it hard enough and the eyes jiggle around independently;
+# when the shaking stops they calm down.
+#
+# Pico 2 W on a DFRobot Gravity expansion board, with the LCD on its GPIO pins.
 #
 #   LCD pin  Pico pin            LCD pin  Pico pin
-#   VCC      3V3 (OUT)           RST1     GP7
-#   GND      GND                 RST2     GP8
-#   DIN      GP3                 BL1      GP9
-#   CLK      GP2                 BL2      GP10
-#   CS1      GP4                 DC       GP6
-#   CS2      GP5
+#   VCC      3V3 (OUT)           RST1     GP15
+#   GND      GND                 RST2     GP20
+#   DIN      GP3                 BL1      GP21
+#   CLK      GP2                 BL2      GP22
+#   CS1      GP13                DC       GP12
+#   CS2      GP14
 #
-#   Accelerometer  Pico pin
-#   VCC            3V3 (OUT)
-#   GND            GND
-#   SDA            GP0
-#   SCL            GP1
+#   Accelerometer: plug into the Gravity board's I2C1 connector (SDA GP26, SCL GP27)
 #
-# Upload gc9d01.py, accel.py and main.py to the Pico.
+# Upload gc9d01.py, accel.py, wifi_time.py, wifi_config.py and main.py to the Pico.
 
 import random
 from math import sqrt
-from framebuf import FrameBuffer, RGB565
-from machine import I2C, Pin
+from framebuf import FrameBuffer, MONO_HLSB, RGB565
+from machine import Pin, SoftI2C
 from time import sleep_ms, ticks_add, ticks_diff, ticks_ms
 
 from accel import ADDRESS, Accelerometer
 from gc9d01 import BGR, ROTATIONS, SIZE, DualEye
 
+try:
+    import wifi_config
+    import wifi_time
+    print("Wi-Fi config loaded")
+except ImportError:
+    print("Wi-Fi config not found")
+    wifi_config = None # No Wi-Fi details, so the eyes run without the clock
+
 SCK_PIN = 2
 MOSI_PIN = 3 # The LCD's DIN
-DC_PIN = 6
-CS_PINS = (4, 5) # CS1, CS2
-RST_PINS = (7, 8) # RST1, RST2
-BL_PINS = (9, 10) # BL1, BL2
+DC_PIN = 12
+CS_PINS = (13, 14) # CS1, CS2
+RST_PINS = (15, 20) # RST1, RST2
+BL_PINS = (21, 22) # BL1, BL2
 
-I2C_ID = 0
-SDA_PIN = 0
-SCL_PIN = 1
-ACCEL_ADDRESS = ADDRESS # 0x19, or 0x18 if the board's address switch is flipped
+# Gravity expansion board's I2C1 connector (read with software I2C).
+SDA_PIN = 26
+SCL_PIN = 27
+ACCEL_ADDRESS = 0x19 # 0x18 if the sensor's address switch is flipped
 
 # How hard you must shake, in g. Holding it still reads about 0, a gentle wave
 # about 0.3 to 0.5, and a proper shake 1 or more.
@@ -64,8 +71,21 @@ STARTUP_TEST_MS = 3000 # Show a test screen for this long first (0 to skip)
 FRAME_MS = 15
 MIN_EXPRESSION_MS = 1500
 MAX_EXPRESSION_MS = 4000
+SLEEP_CHANCE = 0.08 # Chance that the next expression is a sleep (0 to turn off)
+SLEEP_MS = 30000 # How long a sleep lasts
+Z_CYCLE_MS = 3000 # Each Z takes this long to float up the screen
 MIN_BLINK_MS = 1500
 MAX_BLINK_MS = 5000
+
+# The clock: the time (screen 1) and date (screen 2) pop up now and then
+SHOW_CLOCK = True
+CLOCK_INTERVAL_S = 60 # Seconds of eyes between each pop-up
+CLOCK_SHOW_MS = 3000
+WIFI_MESSAGE_MS = 2000 # How long "WI-FI OK" is shown at start-up
+UTC_OFFSET_HOURS = 0 # Hours ahead of UTC (for example 1 for central Europe)
+UK_DAYLIGHT_SAVING = True # Adds an hour in the UK summer; set False elsewhere
+SYNC_INTERVAL_MIN = 360 # Re-check the time from the internet this often
+SYNC_RETRY_MIN = 10 # Try again this soon if Wi-Fi failed
 
 
 def rgb(red, green, blue):
@@ -141,6 +161,7 @@ EXPRESSIONS = (
     ("sad", {"slant": -0.8, "tilt": -6, "brow_y": -1, "look_y": 0.6, "open": 0.85}, {}),
     ("surprised", {"brow_y": -7, "pupil": 0.5}, {}),
     ("sleepy", {"open": 0.3, "brow_y": 2, "look_y": 0.5}, {}),
+    ("sleeping", {"open": 0.0, "brow_y": 4, "tilt": -2}, {}),
     ("suspicious", {"open": 0.55, "slant": 0.4, "tilt": 3, "look_x": 1},
      {1: {"open": 0.85, "slant": 0.0, "tilt": -3, "brow_y": -5}}),
     ("wink", {"lower": 0.5, "brow_y": -2},
@@ -308,6 +329,67 @@ def show_test_screen(lcd, index):
     lcd.show(index, buffer)
 
 
+DAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+glyph_bits = bytearray(8)
+glyph = FrameBuffer(glyph_bits, 8, 8, MONO_HLSB)
+
+
+def draw_text(text, y, scale, colour=BROW, x=None):
+    # The built-in 8x8 font, enlarged; centred on the screen unless x is given
+    if x is None:
+        x = (SIZE - len(text) * 8 * scale) // 2
+    for character in text:
+        glyph.fill(0)
+        glyph.text(character, 0, 0, 1)
+        for row in range(8):
+            bits = glyph_bits[row]
+            for column in range(8):
+                if bits & (0x80 >> column):
+                    frame.fill_rect(x + column * scale, y + row * scale, scale, scale, colour)
+        x += 8 * scale
+
+
+def show_message(lcd, *lines):
+    for index in range(2):
+        frame.fill(BLACK)
+        top = 80 - len(lines) * 16
+        for number, text in enumerate(lines):
+            draw_text(text, top + number * 32, 3)
+        lcd.show(index, buffer)
+
+
+def show_clock(lcd, local):
+    month, day, hour, minute, weekday = local[1], local[2], local[3], local[4], local[6]
+    frame.fill(BLACK)
+    draw_text("{:02d}".format(hour), 26, 6)
+    draw_text("{:02d}".format(minute), 86, 6)
+    lcd.show(0, buffer)
+    frame.fill(BLACK)
+    draw_text(DAYS[weekday], 22, 3)
+    draw_text("{:02d}".format(day), 56, 6)
+    draw_text(MONTHS[month - 1], 110, 3)
+    lcd.show(1, buffer)
+
+
+def draw_z(x, y, size, thickness):
+    frame.fill_rect(x, y, size, thickness, WHITE)
+    frame.fill_rect(x, y + size - thickness, size, thickness, WHITE)
+    for offset in range(thickness):
+        frame.line(x + size - 1 - offset, y, x - offset + 1, y + size - 1, WHITE)
+
+
+def draw_zs(now):
+    # Three Zs float up and to the right, growing as they go, staggered in time
+    for number in range(3):
+        progress = ((now + number * Z_CYCLE_MS // 3) % Z_CYCLE_MS) / Z_CYCLE_MS
+        size = 8 + int(progress * 20)
+        x = 84 + int(progress * 30) + (number % 2) * 6
+        y = 80 - int(progress * 66)
+        draw_z(x, y, size, 2 + size // 10)
+
+
 class ShakeDetector:
     """Turns accelerometer readings into a 0 to 1 shake level that fades out."""
 
@@ -342,8 +424,23 @@ class ShakeDetector:
         return self.level
 
 
+def render_eyes(lcd, eyes, blink, now=0, sleeping=False, shake=0.0):
+    for eye in eyes:
+        eye.step(shake)
+        eye.draw(blink, shake)
+        if sleeping:
+            draw_zs(now)
+        lcd.show(eye.index, buffer)
+
+
+def sync_time():
+    return wifi_time.sync(wifi_config.SSID, wifi_config.PASSWORD)
+
+
 def choose_expression(previous):
-    choices = [item for item in EXPRESSIONS if item[0] != previous]
+    if previous != "sleeping" and random.random() < SLEEP_CHANCE:
+        return next(item for item in EXPRESSIONS if item[0] == "sleeping")
+    choices = [item for item in EXPRESSIONS if item[0] not in (previous, "sleeping")]
     return choices[random.randrange(len(choices))]
 
 
@@ -366,7 +463,8 @@ def main():
     eyes = [Eye(0, INNER[0]), Eye(1, INNER[1])]
 
     try:
-        i2c = I2C(I2C_ID, sda=Pin(SDA_PIN), scl=Pin(SCL_PIN), freq=400_000)
+        # Software I2C: the Pico's hardware I2C1 gets I/O errors from this sensor
+        i2c = SoftI2C(sda=Pin(SDA_PIN), scl=Pin(SCL_PIN), freq=50_000)
         sensor = Accelerometer(i2c, ACCEL_ADDRESS)
     except OSError as error:
         print("Accelerometer not found, check wiring and address:", error)
@@ -379,19 +477,51 @@ def main():
         sleep_ms(STARTUP_TEST_MS)
 
     name = None
+    if SHOW_CLOCK and wifi_config is None:
+        show_message(lcd, "NO", "WI-FI", "CONFIG")
+        sleep_ms(WIFI_MESSAGE_MS)
+    clock_enabled = SHOW_CLOCK and wifi_config is not None
+    time_set = False
+    if clock_enabled:
+        show_message(lcd, "WI-FI", "...")
+        time_set = sync_time()
+        if time_set:
+            show_message(lcd, "WI-FI", "OK")
+            sleep_ms(WIFI_MESSAGE_MS)
+            show_clock(lcd, wifi_time.local_time(UTC_OFFSET_HOURS, UK_DAYLIGHT_SAVING))
+            sleep_ms(CLOCK_SHOW_MS)
+        else:
+            show_message(lcd, "NO", "WI-FI")
+            sleep_ms(WIFI_MESSAGE_MS)
     now = ticks_ms()
+    next_sync = ticks_add(now, (SYNC_INTERVAL_MIN if time_set else SYNC_RETRY_MIN) * 60000)
+    next_clock = ticks_add(now, CLOCK_INTERVAL_S * 1000)
     next_expression = now
     next_blink = ticks_add(now, random.randint(MIN_BLINK_MS, MAX_BLINK_MS))
     blink_frame = len(BLINK_FRAMES)
 
     while True:
         now = ticks_ms()
+        if clock_enabled and ticks_diff(now, next_sync) >= 0:
+            time_set = sync_time() or time_set
+            now = ticks_ms()
+            next_sync = ticks_add(now, (SYNC_INTERVAL_MIN if time_set else SYNC_RETRY_MIN) * 60000)
+        if time_set and ticks_diff(now, next_clock) >= 0:
+            for blink in BLINK_FRAMES[:2]:
+                render_eyes(lcd, eyes, blink)
+                sleep_ms(FRAME_MS)
+            show_clock(lcd, wifi_time.local_time(UTC_OFFSET_HOURS, UK_DAYLIGHT_SAVING))
+            sleep_ms(CLOCK_SHOW_MS)
+            now = ticks_ms()
+            next_clock = ticks_add(now, CLOCK_INTERVAL_S * 1000)
+            blink_frame = 0 # Open the eyes again
         if ticks_diff(now, next_expression) >= 0:
             expression = choose_expression(name)
             name = expression[0]
             apply_expression(eyes, expression)
             next_expression = ticks_add(
-                now, random.randint(MIN_EXPRESSION_MS, MAX_EXPRESSION_MS)
+                now, SLEEP_MS if name == "sleeping"
+                else random.randint(MIN_EXPRESSION_MS, MAX_EXPRESSION_MS)
             )
         if blink_frame >= len(BLINK_FRAMES) and ticks_diff(now, next_blink) >= 0:
             blink_frame = 0
@@ -403,10 +533,10 @@ def main():
             blink_frame += 1
 
         shake = detector.update(now)
-        for eye in eyes:
-            eye.step(shake)
-            eye.draw(blink, shake)
-            lcd.show(eye.index, buffer)
+        if shake > 0 and name == "sleeping":
+            next_expression = now # Shaking wakes the pumpkin up
+            name = None
+        render_eyes(lcd, eyes, blink, now, name == "sleeping", shake)
         sleep_ms(FRAME_MS)
 
 

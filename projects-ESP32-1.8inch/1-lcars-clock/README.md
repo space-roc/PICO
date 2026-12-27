@@ -135,7 +135,22 @@ backtrace.
 ## Pictures of the Sun, Moon and planets
 
 The pictures are 32 × 32 PNGs in [images/sky](images/sky), drawn by
-`sky_sprites.py` (original artwork made in code). The firmware uses them
+`sky_sprites.py` (original artwork made in code). Each body is rendered as a
+lit sphere with a texture made from 3-D noise, roughly matching the real
+surface:
+- **Sun:** granulation, a reddened limb and sunspots.
+- **Moon:** its seas in their real places, with bright Tycho and Copernicus.
+- **Mercury:** cratered.
+- **Venus:** cloud bands.
+- **Mars:** dark regions and a north polar cap.
+- **Jupiter:** belts, zones and the Great Red Spot.
+- **Saturn:** banded and flattened, with the C, B and A rings, the Cassini
+  division and the rings' shadow.
+- **Uranus:** pale and lying on its side.
+- **Neptune:** a dark spot and white clouds.
+
+Saturn's ball is 7 pixels in radius, so its rings fit in the square at
+their true proportions. The firmware uses them
 from `SkySprites.h`, which is made from the PNGs. To use your own pictures,
 replace any of the PNGs (any size: they are scaled to 32 × 32, and
 transparency is kept), then run:
@@ -146,7 +161,7 @@ python sky_sprites.py header   # images/sky/*.png -> SkySprites.h
 ```
 
 `python sky_sprites.py draw` redraws the original pictures (it overwrites the
-PNGs). Both need Pillow (`pip install pillow`). If you replace a picture,
+PNGs). Both need Pillow, and `draw` also needs numpy (`pip install pillow numpy`). If you replace a picture,
 keep the body about the same size within the square: `SPRITE_DISC` in
 `WatchFace.h` gives each body's radius as a fraction of the picture's
 half-width, and is used for the Moon's phase and the true size of the Sun and

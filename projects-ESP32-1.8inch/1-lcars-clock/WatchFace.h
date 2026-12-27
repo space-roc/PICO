@@ -1019,9 +1019,9 @@ static const uint16_t SKY_COLOURS[SKY_BODIES] = {
 // images/sky/*.png). SKY_MARKER is the smallest half-width of the picture in
 // pixels; SPRITE_DISC is the body's radius as a fraction of that half-width
 // (Saturn's rings and the Sun's glow take up the rest).
-constexpr float SKY_MARKER[SKY_BODIES] = {8, 7.5f, 4.5f, 5, 4.5f, 6.5f, 8, 5, 5};
+constexpr float SKY_MARKER[SKY_BODIES] = {8, 7.5f, 4.5f, 5, 4.5f, 6.5f, 10, 5, 5};
 constexpr float SPRITE_DISC[SKY_BODIES] = {12 / 16.0f, 15 / 16.0f, 14 / 16.0f, 14 / 16.0f, 14 / 16.0f,
-                                           15 / 16.0f, 9 / 16.0f, 14 / 16.0f, 14 / 16.0f};
+                                           15 / 16.0f, 7 / 16.0f, 14 / 16.0f, 14 / 16.0f};
 constexpr float SUN_MOON_RADIUS_DEG = 0.26f;  // Both are about half a degree across.
 
 // Readout and buttons over the top and bottom of the window.

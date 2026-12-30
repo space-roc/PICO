@@ -14,7 +14,8 @@ $sketchFiles = @(
     "LcarsClock.ino", "InputEvent.h", "KnobBoard.h", "KnobBoard.cpp", "KnobPanelInit.c",
     "esp_lcd_sh8601.c", "esp_lcd_sh8601.h",
     "WatchConfig.h", "WatchFace.h", "LcarsStyle.h", "Stopwatch.h", "Chrono.h", "TinyFont.h",
-    "SkyView.h", "SkyPositions.h", "SkySprites.h", "SkyStars.h", "Countdown.h"
+    "SkyView.h", "SkyPositions.h", "SkySprites.h", "SkyStars.h", "Countdown.h",
+    "Facts.h", "SatTrack.h", "SatService.h", "Orbit.h", "Orbit.c", "CatalogCsv.h", "CelestrakCA.h"
 )
 
 $cli = Get-Command arduino-cli -ErrorAction SilentlyContinue
@@ -40,9 +41,9 @@ try {
     }
     Copy-Item -LiteralPath $secrets -Destination (Join-Path $sketchDir "wifi_secrets.h")
 
-    # Astronomy Engine for the sky screen (downloaded once into .deps/).
-    $depsDir = & (Join-Path $PSScriptRoot "fetch-astronomy.ps1")
-    foreach ($file in @("astronomy.c", "astronomy.h")) {
+    # Astronomy Engine (sky screen) and SGP4 (Starlink screen), downloaded once into .deps/.
+    $depsDir = & (Join-Path $PSScriptRoot "fetch-deps.ps1")
+    foreach ($file in @("astronomy.c", "astronomy.h", "SGP4.c", "SGP4.h")) {
         Copy-Item -LiteralPath (Join-Path $depsDir $file) -Destination $sketchDir
     }
     # The sketch passes the time in; drop the engine's own clock code.

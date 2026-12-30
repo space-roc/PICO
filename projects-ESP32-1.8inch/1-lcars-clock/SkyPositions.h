@@ -72,4 +72,21 @@ public:
     }
     return true;
   }
+
+  // Added for the Starlink screen: unit vector from the Earth to the Sun in
+  // the equator-of-date frame, used as TEME (they differ by under a
+  // thousandth of a degree, far below what the shadow test needs).
+  static bool sunTeme(time_t utcSeconds,float out[3]) {
+    if(utcSeconds < 1577836800) return false;
+    astro_time_t t=Astronomy_TimeFromDays((double(utcSeconds)-946728000.0)/86400.0);
+    astro_vector_t s=Astronomy_GeoVector(BODY_SUN,t,NO_ABERRATION);
+    if(s.status!=ASTRO_SUCCESS) return false;
+    astro_rotation_t rot=Astronomy_Rotation_EQJ_EQD(&t);
+    if(rot.status!=ASTRO_SUCCESS) return false;
+    astro_vector_t r=Astronomy_RotateVector(rot,s);
+    double n=sqrt(r.x*r.x+r.y*r.y+r.z*r.z);
+    if(r.status!=ASTRO_SUCCESS || !(n>0)) return false;
+    out[0]=float(r.x/n); out[1]=float(r.y/n); out[2]=float(r.z/n);
+    return true;
+  }
 };

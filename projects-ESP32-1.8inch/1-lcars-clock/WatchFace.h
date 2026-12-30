@@ -11,11 +11,14 @@
 #include "SkyStars.h"
 #include "SkyView.h"
 #include "Countdown.h"
+#include "Facts.h"
+#include "SatTrack.h"
 #include "Stopwatch.h"
 #include "TinyFont.h"
 
 // LCARS screens for the 360 x 360 round panel: the digital and analogue
-// clock faces, the rotary menu, the stopwatch and the sky. Pure drawing code with no
+// clock faces, the rotary menu, the stopwatch, the timer, the sky, the
+// Starlink satellites and Star Trek facts. Pure drawing code with no
 // Arduino dependency: the sketch fills in a State, and tests.cpp renders the
 // same screens on a PC.
 namespace face {
@@ -32,12 +35,12 @@ constexpr float MID_UNIT = 5, MID_STROKE = 5.5f;  // Timer HH:MM:SS.
 enum class Source : uint8_t { None, Usb, Ntp };
 
 // Which screen to draw. Each has its own cached static layer in Renderer.
-enum class View : uint8_t { Digital, Analogue, Menu, Stopwatch, Sky, Timer };
-constexpr int VIEW_COUNT = 6;
+enum class View : uint8_t { Digital, Analogue, Menu, Stopwatch, Sky, Timer, Sats, Facts };
+constexpr int VIEW_COUNT = 8;
 
 // Menu entries, in the order they sit round the menu (first at the top,
 // then clockwise).
-enum MenuItem : int { MENU_CLOCK, MENU_STOPWATCH, MENU_TIMER, MENU_SKY, MENU_COUNT };
+enum MenuItem : int { MENU_CLOCK, MENU_STOPWATCH, MENU_TIMER, MENU_SKY, MENU_SATS, MENU_FACTS, MENU_COUNT };
 
 // Sky bodies, in SkyPositions order.
 constexpr int SKY_BODIES = 9;
@@ -77,6 +80,20 @@ struct State {
   bool tmRunning = false, tmFinished = false, tmPaused = false;
   int tmField = countdown::MINUTES;  // Field the knob sets.
   float skyBodyAz[SKY_BODIES] = {}, skyBodyAlt[SKY_BODIES] = {};
+
+  // Satellites screen. Its view uses the sky fields above (the sketch keeps
+  // a separate aim for each of the two screens).
+  const sat::Store* satStore = nullptr;
+  double satUtc = 0;           // Now, with milliseconds.
+  float satSun[3] = {};        // Unit vector to the Sun, TEME frame.
+  bool satSunValid = false;
+  uint32_t satSelected = 0;    // Catalogue number of the satellite tracked, 0 = none.
+  int satSelectedIndex = -1;   // Where it was last found in the store (a hint).
+  char satStatus[32] = "";     // Catalogue state, shown when there are no positions.
+  double obsLat = 54.0, obsLon = -1.2, obsHeight = 0;  // Observer (WatchConfig.h).
+
+  // Facts screen: which fact shows.
+  int factIndex = 0;
 };
 
 // ---- Pixels and blending -------------------------------------------------
@@ -275,6 +292,10 @@ struct GlyphCoverage {
   uint8_t* q = nullptr;
 };
 
+// Allocates the glyph cache. The firmware points this at PSRAM, keeping the
+// small internal RAM free for Wi-Fi and TLS.
+inline void* (*cacheAlloc)(size_t) = malloc;
+
 inline GlyphCoverage* glyphCoverage(char ch, float unit, float width) {
   static GlyphCoverage cache[40];
   static int used = 0;
@@ -289,7 +310,7 @@ inline GlyphCoverage* glyphCoverage(char ch, float unit, float width) {
   c.x0 = int(floorf(-hw - 1)); c.y0 = c.x0;
   c.w = int(floorf(4 * unit + hw + 1)) - c.x0 + 1;
   c.h = int(floorf(8 * unit + hw + 1)) - c.y0 + 1;
-  c.q = static_cast<uint8_t*>(malloc(size_t(c.w) * c.h));
+  c.q = static_cast<uint8_t*>(cacheAlloc(size_t(c.w) * c.h));
   if (!c.q) return nullptr;
   float segs[24][4];
   int n = 0;
@@ -365,7 +386,7 @@ inline uint16_t ringColour(const State& s, int seg) {
     }
     return colour;
   }
-  if (s.view == View::Sky) {
+  if (s.view == View::Sky || s.view == View::Sats) {
     // Zoom gauge: dark for the whole sky, filling as the knob zooms in.
     int lit = int(sky::zoomFraction(s.skyFov) * 60 + 0.5f);
     if (seg < lit) colour = seg % 5 == 0 ? PEACH : ORANGE;
@@ -673,12 +694,12 @@ inline void drawAnalogueLive(uint16_t* px, const State& s) {
 // top, then clockwise. Each label sits on the outer side of its disc. Tap an
 // app to open it; the one you came from has a peach outline.
 
-constexpr float MENU_ORBIT = 92;   // Distance of each disc from the centre.
-constexpr float MENU_DISC = 36;    // Disc radius.
-constexpr float MENU_TOUCH = 46;   // Tap radius (a little larger than the disc).
+constexpr float MENU_ORBIT = 96;   // Distance of each disc from the centre.
+constexpr float MENU_DISC = 32;    // Disc radius.
+constexpr float MENU_TOUCH = 42;   // Tap radius (a little larger than the disc).
 
-static const char* const MENU_LABELS[MENU_COUNT] = {"CLOCK", "STOPWATCH", "TIMER", "SKY"};
-static const uint16_t MENU_COLOURS[MENU_COUNT] = {ORANGE, LILAC, PEACH, ICE};
+static const char* const MENU_LABELS[MENU_COUNT] = {"CLOCK", "STOPWATCH", "TIMER", "SKY", "STARLINK", "FACTS"};
+static const uint16_t MENU_COLOURS[MENU_COUNT] = {ORANGE, LILAC, PEACH, ICE, VIOLET, TAN};
 
 inline void menuItemCentre(int item, float& x, float& y) {
   float a = (item * 360.0f / MENU_COUNT) * 0.01745329f;  // 0 = top, clockwise.
@@ -774,6 +795,34 @@ inline void timerIcon(uint16_t* px, float cx, float cy, uint16_t, float k) {
   });
 }
 
+// A satellite: body and antenna between two solar panels.
+inline void satelliteIcon(uint16_t* px, float cx, float cy, uint16_t bg, float k) {
+  auto b = [&](float x0, float y0, float x1, float y1, uint16_t c) {
+    box(px, int(cx + x0 * k), int(cy + y0 * k), int(cx + x1 * k), int(cy + y1 * k), c);
+  };
+  b(-31, -9, -12, 10, BLACK);  // Panels...
+  b(12, -9, 31, 10, BLACK);
+  b(-22.5f, -9, -20.5f, 10, bg);  // ...with a seam each.
+  b(20.5f, -9, 22.5f, 10, bg);
+  b(-12, -1, 12, 2, BLACK);    // Strut.
+  float r = 2.5f * k;
+  box(px, int(cx - 7 * k), int(cy - 10 * k), int(cx + 7 * k), int(cy + 12 * k), BLACK, r, r, r, r);  // Body.
+  capsule(px, cx, cy - 10 * k, cx, cy - 19 * k, 2.6f * k, BLACK);  // Antenna.
+  disc(px, cx, cy - 21 * k, 3.6f * k, BLACK);
+}
+
+// An open book: two pages with lines of text.
+inline void factsIcon(uint16_t* px, float cx, float cy, uint16_t bg, float k) {
+  float r = 3 * k;
+  box(px, int(cx - 28 * k), int(cy - 19 * k), int(cx - 2 * k), int(cy + 19 * k), BLACK, r, 0, 0, r);
+  box(px, int(cx + 2 * k), int(cy - 19 * k), int(cx + 28 * k), int(cy + 19 * k), BLACK, 0, r, r, 0);
+  for (int i = 0; i < 4; i++) {
+    float y = cy + (-11 + 7.5f * i) * k;
+    box(px, int(cx - 23 * k), int(y), int(cx - (i == 3 ? 14 : 7) * k), int(y + 2.4f * k), bg);
+    box(px, int(cx + 7 * k), int(y), int(cx + (i == 1 ? 15 : 23) * k), int(y + 2.4f * k), bg);
+  }
+}
+
 // Anti-aliased ring between radii rIn and rOut.
 inline void annulus(uint16_t* px, float cx, float cy, float rIn, float rOut, uint16_t colour) {
   float mid = (rIn + rOut) / 2, hw = (rOut - rIn) / 2;
@@ -797,7 +846,9 @@ inline void drawMenuStatic(uint16_t* px, const State&) {
     if (i == MENU_CLOCK) clockIcon(px, cx, cy, MENU_COLOURS[i], k);
     else if (i == MENU_STOPWATCH) stopwatchIcon(px, cx, cy, MENU_COLOURS[i], k);
     else if (i == MENU_TIMER) timerIcon(px, cx, cy, MENU_COLOURS[i], k);
-    else skyIcon(px, cx, cy, MENU_COLOURS[i], k);
+    else if (i == MENU_SKY) skyIcon(px, cx, cy, MENU_COLOURS[i], k);
+    else if (i == MENU_SATS) satelliteIcon(px, cx, cy, MENU_COLOURS[i], k);
+    else factsIcon(px, cx, cy, MENU_COLOURS[i], k);
     const char* label = MENU_LABELS[i];
     // Label above the top disc, below the others.
     int ly = cy < CENTER - 10 ? int(cy - MENU_DISC - 20) : int(cy + MENU_DISC + 6);
@@ -1769,7 +1820,8 @@ inline bool skyPointAt(const State& s, int x, int y, float& az, float& alt) {
   return skyView(s).unproject(x + 0.5f - CENTER, y + 0.5f - CENTER, az, alt);
 }
 
-inline void drawSkyLive(uint16_t* px, const State& s) {
+// keepClear: places (such as captions) that body labels must not cover.
+inline void drawSkyLive(uint16_t* px, const State& s, const Rect* keepClear = nullptr, int nKeepClear = 0) {
   if (!s.skyValid) {
     textCentred(px, 122, "AWAITING", RED, 2, 3);
     textCentred(px, 210, "TIME SIGNAL", RED, 2, 3);
@@ -1779,8 +1831,9 @@ inline void drawSkyLive(uint16_t* px, const State& s) {
   const float rpp = v.radiansPerPixel();
   float bx[SKY_BODIES], by[SKY_BODIES], br[SKY_BODIES];
   bool shown[SKY_BODIES];
-  Rect placed[SKY_BODIES * 2 + 2];
+  Rect placed[SKY_BODIES * 2 + 6];
   int nPlaced = 0;
+  for (int i = 0; i < nKeepClear && i < 4; i++) placed[nPlaced++] = keepClear[i];
   const Button& tp = SKY_TOP_PILL;
   placed[nPlaced++] = {tp.x0, tp.y0, tp.x1, tp.y1};
   placed[nPlaced++] = {SKY_BOTTOM_PILL.x0, SKY_BOTTOM_PILL.y0, SKY_MENU_BUTTON.x1, SKY_MENU_BUTTON.y1};
@@ -1839,6 +1892,236 @@ inline void drawSkyLive(uint16_t* px, const State& s) {
   }
 }
 
+// ---- Starlink satellites ------------------------------------------------------
+// The sky screen's window (grid, compass, optional stars, Sun, Moon and
+// planets) with every Starlink above the horizon drawn as a dot: pale yellow
+// in sunlight, dim blue in the Earth's shadow. Sunlit ones are the ones you
+// might see by eye, around dusk and dawn. Tap one to track it: the view
+// follows it, and its name, elevation and range show at the top.
+
+constexpr uint16_t SAT_LIT = rgb565(0xFFF0B0);
+constexpr uint16_t SAT_SHADOW = rgb565(0x4D6FA8);
+constexpr float SAT_DOT = 1.6f;   // Dot radius in pixels.
+constexpr int SAT_TAP_PX = 14;    // A tap this close picks a satellite.
+
+// Calls visit(index, record, look, x, y, inWindow) for every satellite above
+// the horizon (x, y are screen pixels when inWindow). Returns how many.
+template <typename F>
+inline int forEachSatellite(const State& s, const sky::View& v, F visit) {
+  if (!s.satStore || !s.satStore->records) return 0;
+  const sat::Store& st = *s.satStore;
+  const sat::Frame f(s.satUtc, s.obsLat, s.obsLon, s.obsHeight, s.satSunValid ? s.satSun : nullptr);
+  const int n = st.count;
+  int up = 0;
+  for (int i = 0; i < n; i++) {
+    sat::Record r;
+    if (!sat::readRecord(st.records[i], r)) continue;
+    sat::Look l;
+    if (!sat::look(r, f, true, l)) continue;
+    up++;
+    float x = 0, y = 0;
+    bool in = v.projectVector({l.e, l.n, l.u}, x, y, v.halfFov + 1e-4f) && length(x, y) <= SKY_R - 2;
+    visit(i, r, l, CENTER + x, CENTER + y, in);
+  }
+  return up;
+}
+
+// The satellite under a tap (nearest within SAT_TAP_PX), or 0.
+inline uint32_t satAt(const State& s, int px, int py, int* index = nullptr) {
+  const sky::View v = skyView(s);
+  uint32_t best = 0;
+  float bestD = SAT_TAP_PX;
+  forEachSatellite(s, v, [&](int i, const sat::Record& r, const sat::Look&, float x, float y, bool in) {
+    float d = length(px + 0.5f - x, py + 0.5f - y);
+    if (in && d < bestD) {
+      bestD = d;
+      best = r.id;
+      if (index) *index = i;
+    }
+  });
+  return best;
+}
+
+// Where the tracked satellite is now (above the horizon or not), or false.
+inline bool satSelectedLook(const State& s, sat::Look& l, int* index = nullptr) {
+  if (!s.satSelected || !s.satStore || !s.satStore->records) return false;
+  int i = sat::findId(*s.satStore, s.satSelected, s.satSelectedIndex);
+  sat::Record r;
+  if (i < 0 || !sat::readRecord(s.satStore->records[i], r)) return false;
+  const sat::Frame f(s.satUtc, s.obsLat, s.obsLon, s.obsHeight, s.satSunValid ? s.satSun : nullptr);
+  if (!sat::look(r, f, false, l)) return false;
+  if (index) *index = i;
+  return true;
+}
+
+// One line of text centred at y, on a sky-coloured backing so it reads over
+// whatever is underneath. Returns the place it takes.
+constexpr int SAT_COUNT_Y = 252, SAT_INFO_Y = 66;  // Caption rows.
+inline Rect captionRect(int y, const char* line) {
+  int w = textWidth(line, 1), x = int(CENTER) - w / 2;
+  return {x - 3, y - 2, x + w + 3, y + 15};
+}
+inline void skyCaption(uint16_t* px, int y, const char* line, uint16_t colour) {
+  Rect r = captionRect(y, line);
+  box(px, r.x0, r.y0, r.x1, r.y1, SKY_BLUE);
+  text(px, r.x0 + 3, y, line, colour, 1, 2);
+}
+
+inline void drawSatsLive(uint16_t* px, const State& s) {
+  if (!s.skyValid) {
+    drawSkyLive(px, s);  // "AWAITING TIME SIGNAL".
+    return;
+  }
+  const sky::View v = skyView(s);
+  int lit = 0;
+  const uint16_t litPx = SAT_LIT, darkPx = SAT_SHADOW;
+  int up = forEachSatellite(s, v, [&](int, const sat::Record&, const sat::Look& l, float x, float y, bool in) {
+    if (l.lit) lit++;
+    if (in) disc(px, x, y, SAT_DOT, l.lit ? litPx : darkPx);
+  });
+
+  // Captions: the count (or the catalogue's state) near the bottom, and for
+  // the tracked satellite its elevation, range and lighting near the top.
+  char count[40], info[40] = "";
+  uint16_t countColour = TAN;
+  if (!s.satStore || s.satStore->count == 0 || s.satStatus[0]) {
+    snprintf(count, sizeof count, "%s", s.satStatus[0] ? s.satStatus : "NO STARLINK DATA");
+    countColour = ORANGE;
+  } else {
+    snprintf(count, sizeof count, "%d UP  %d SUNLIT", up, lit);
+  }
+  sat::Look l{};
+  int index = -1;
+  const bool tracked = s.satSelected && satSelectedLook(s, l, &index);
+  if (tracked) {
+    float elev = asinf(fmaxf(-1, fminf(1, l.u))) / sky::DEG;
+    snprintf(info, sizeof info, "EL %d  %d KM  %s", int(lroundf(elev)), int(lroundf(l.range)),
+             elev < 0 ? "BELOW HORIZON" : (l.lit ? "SUNLIT" : "IN SHADOW"));
+  }
+  Rect captions[2] = {captionRect(SAT_COUNT_Y, count), captionRect(SAT_INFO_Y, info)};
+  drawSkyLive(px, s, captions, info[0] ? 2 : 1);  // Sun, Moon and planets over the dots.
+  skyCaption(px, SAT_COUNT_Y, count, countColour);
+  if (!s.satSelected) return;
+
+  // The tracked satellite: its name in the top pill and a ring round it.
+  const Button& t = SKY_TOP_PILL;
+  pill(px, t.x0, t.y0, t.x1, t.y1, PEACH);
+  if (!tracked) {
+    textCentred(px, t.y0 + 4, "SIGNAL LOST", BLACK, 1, 2);
+    return;
+  }
+  char name[sat::NAME_LEN + 1];
+  memcpy(name, s.satStore->names[index], sat::NAME_LEN);
+  name[sat::NAME_LEN] = 0;
+  textCentred(px, t.y0 + 4, name, BLACK, 1, 2);
+  skyCaption(px, SAT_INFO_Y, info, ICE);
+  float x, y;
+  if (v.projectVector({l.e, l.n, l.u}, x, y, v.halfFov) && length(x, y) <= SKY_R - 8)
+    annulus(px, CENTER + x, CENTER + y, 5, 7, PEACH);
+}
+
+// ---- Star Trek facts ------------------------------------------------------------
+// A title, the fact number, the fact word-wrapped to the round screen, and
+// NEXT and MENU buttons where the stopwatch has its buttons.
+
+constexpr int FACT_TOP = 94, FACT_BOTTOM = 268;  // Text area (rows).
+constexpr float FACT_RADIUS = 150;               // Text stays inside this circle.
+constexpr int FACT_MAX_LINES = 12;
+enum : int { FACT_NEXT, FACT_MENU };
+
+struct FactLayout {
+  int sx = 1, sy = 2, lineH = 0, y0 = 0, lines = 0;
+  int start[FACT_MAX_LINES] = {}, len[FACT_MAX_LINES] = {};
+};
+
+// Characters that fit on a line whose pixel rows run from y0 to y1.
+inline int factLineChars(int y0, int y1, int sx) {
+  float dy = fmaxf(fabsf(y0 - CENTER), fabsf(y1 - CENTER));
+  if (dy >= FACT_RADIUS) return 0;
+  float w = 2 * sqrtf(FACT_RADIUS * FACT_RADIUS - dy * dy) - 16;  // 8 px margin each side.
+  return int((w + sx) / (6 * sx));
+}
+
+// Word-wraps text in letters sx by sy, as few lines as possible, centred in
+// the text area. False if it does not fit.
+inline bool layoutFact(const char* t, int sx, int sy, FactLayout& L) {
+  L.sx = sx;
+  L.sy = sy;
+  L.lineH = 7 * sy + (sy >= 3 ? 6 : 5);
+  const int len = int(strlen(t)), glyphH = 7 * sy;
+  for (int n = 1; n <= FACT_MAX_LINES; n++) {
+    const int total = n * L.lineH - (L.lineH - glyphH);
+    if (total > FACT_BOTTOM - FACT_TOP) return false;
+    const int y0 = (FACT_TOP + FACT_BOTTOM) / 2 - total / 2;
+    int pos = 0, line = 0;
+    bool ok = true;
+    while (ok) {
+      while (pos < len && t[pos] == ' ') pos++;
+      if (pos >= len) break;
+      if (line == n) { ok = false; break; }
+      const int y = y0 + line * L.lineH, cap = factLineChars(y, y + glyphH, sx);
+      int end = -1;  // End of the last word that fits.
+      for (int i = pos;; i++) {
+        if (t[i] == ' ' || t[i] == 0) {
+          if (i - pos > cap) break;
+          end = i;
+          if (t[i] == 0) break;
+        }
+      }
+      if (end < 0) { ok = false; break; }  // A word longer than the line.
+      L.start[line] = pos;
+      L.len[line] = end - pos;
+      line++;
+      pos = end;
+    }
+    if (ok) {
+      L.lines = line;
+      L.y0 = y0;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Largest lettering the fact fits in: wide, then tall, then small.
+inline bool layoutFactBest(const char* t, FactLayout& L) {
+  return layoutFact(t, 2, 3, L) || layoutFact(t, 1, 3, L) || layoutFact(t, 1, 2, L);
+}
+
+inline int factButtonAt(int x, int y) {
+  int b = stopwatchButtonAt(x, y);  // Same places as the stopwatch buttons.
+  return b == SW_START_STOP ? FACT_NEXT : (b == SW_LAP_RESET ? FACT_MENU : -1);
+}
+
+inline void drawFactsStatic(uint16_t* px, const State& s) {
+  const int index = ((s.factIndex % facts::COUNT) + facts::COUNT) % facts::COUNT;
+  box(px, 104, 42, 256, 42 + BAR, VIOLET, PILL, PILL, PILL, PILL);
+  textCentred(px, 46, "STAR TREK FACTS", BLACK, 1, 2);
+  char buf[32];
+  snprintf(buf, sizeof buf, "RECORD %d OF %d", index + 1, facts::COUNT);
+  textCentred(px, 70, buf, TAN, 1, 2);
+  const char* fact = facts::TEXT[index];
+  FactLayout L;
+  if (layoutFactBest(fact, L)) {
+    for (int i = 0; i < L.lines; i++) {
+      char line[64];
+      int n = L.len[i] < 63 ? L.len[i] : 63;
+      for (int k = 0; k < n; k++) {
+        char c = fact[L.start[i] + k];
+        line[k] = c >= 'a' && c <= 'z' ? char(c - 32) : c;
+      }
+      line[n] = 0;
+      textCentred(px, L.y0 + i * L.lineH, line, i == 0 ? ORANGE : PEACH, L.sx, L.sy);
+    }
+  }
+  auto button = [&](const Button& b, uint16_t colour, const char* label) {
+    box(px, b.x0, b.y0, b.x1, b.y1, colour, PILL, PILL, PILL, PILL);
+    text(px, (b.x0 + b.x1) / 2 - textWidth(label, 1) / 2, b.y0 + 6, label, BLACK, 1, 2);
+  };
+  button(SW_BUTTONS[0], ORANGE, "NEXT");
+  button(SW_BUTTONS[1], LILAC, "MENU");
+}
+
 inline void drawStatic(uint16_t* px, const State& s) {
   switch (s.view) {
     case View::Digital: drawDigitalStatic(px, s); break;
@@ -1847,6 +2130,8 @@ inline void drawStatic(uint16_t* px, const State& s) {
     case View::Stopwatch: drawStopwatchStatic(px, s); break;
     case View::Sky: drawSkyStatic(px, s); break;
     case View::Timer: drawTimerStatic(px, s); break;
+    case View::Sats: drawSkyStatic(px, s); break;
+    case View::Facts: drawFactsStatic(px, s); break;
   }
 }
 inline void drawLive(uint16_t* px, const State& s) {
@@ -1857,6 +2142,8 @@ inline void drawLive(uint16_t* px, const State& s) {
     case View::Stopwatch: drawStopwatchLive(px, s); break;
     case View::Sky: drawSkyLive(px, s); break;
     case View::Timer: drawTimerLive(px, s); break;
+    case View::Sats: drawSatsLive(px, s); break;
+    case View::Facts: break;  // All in the static layer.
   }
 }
 
@@ -1910,7 +2197,8 @@ class Renderer {
     }
     // The sky layer holds the window, horizon, compass and readouts, so it
     // changes whenever the view is turned or zoomed.
-    if (s.view == View::Sky) key |= skyKey(s) << 2;
+    if (s.view == View::Sky || s.view == View::Sats) key |= skyKey(s) << 2;
+    if (s.view == View::Facts) key |= uint32_t(s.factIndex & 0xFFFF) << 2;
     if (!valid_[f] || key != key_[f]) {
       for (int i = 0; i < SIZE * SIZE; i++) base_[f][i] = BLACK;
       drawStatic(base_[f], s);

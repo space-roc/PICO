@@ -136,30 +136,32 @@ LCARS lettering.
 
 ```
                        CLOCK                       label outside its disc (TAN)
-                        ⦿⦿                         app discs r 36, 92 px from the centre
+                        ⦿⦿                         app discs r 32, 96 px from the centre
                  ╭──── ⦿⦿⦿⦿ ────╮                  orbit track r 90-94 (RING_MARK)
                  │  ( MAIN MENU ) │                 title pill, y 138-159
                  │      14:27     │                 time y 166 (ORANGE, 2 x 3)
                  │  TAP TO SELECT │                 y 196 (TAN)
-               ⦿⦿⦿              ⦿⦿⦿
-                SKY            STOPWATCH
+             FACTS ⦿⦿        ⦿⦿ STOPWATCH
+                 ⦿⦿             ⦿⦿
+              STARLINK        TIMER
                         ⦿⦿
-                       TIMER                       label below (centre y below 170)
+                        SKY                        label below (centre y below 170)
    (outer ring: fixed minute track, r 162-175)
 ```
 
-- **Apps:** discs of radius 36 spaced evenly round a circle of radius 92,
+- **Apps:** six discs of radius 32 spaced evenly round a circle of radius 96,
   starting at the top and going clockwise: clock (`ORANGE`), stopwatch
-  (`LILAC`), timer (`PEACH`), sky (`ICE`). A black gap 4 px wide separates
+  (`LILAC`), timer (`PEACH`), sky (`ICE`), Starlink (`VIOLET`), facts (`TAN`). A black gap 4 px wide separates
   each disc from the orbit track. Labels sit on the outer side of their disc:
   above it for discs in the top half, otherwise below.
 - **Icons** (black, drawn for radius 44 and scaled to the disc): a clock face
   with hands at 10:10; a stopwatch (body, crown, side button, hand); an
   hourglass with sand in the lower bulb; a crescent moon, a ringed planet and
-  two stars.
-- **Current app:** a `PEACH` outline (radius 39-43) round the app you came
+  two stars; a satellite (body and antenna between two solar panels); an open
+  book.
+- **Current app:** a `PEACH` outline (radius 35-39) round the app you came
   from. Swiping down returns to it.
-- **Tap areas:** radius 46 round each disc centre.
+- **Tap areas:** radius 42 round each disc centre.
 ## 5d. Stopwatch
 
 ```
@@ -271,6 +273,45 @@ LCARS lettering.
   (logarithmic), `ORANGE` with every fifth segment `PEACH`.
 - **Waiting:** "AWAITING" and "TIME SIGNAL" in `RED`, 2 x 3, until positions
   are known.
+
+## 5e-2. Starlink
+
+The sky screen's layout, with its own view and STARS setting (off at first).
+
+- **Satellites:** above the horizon only, discs of radius 1.6 px: `#FFF0B0`
+  in sunlight, `#4D6FA8` in the Earth's shadow. Drawn before the bodies, so
+  the Sun, Moon and planets stay on top.
+- **Count line:** y 252, `TAN` 1 x 2 on a sky-coloured backing:
+  `612 UP  241 SUNLIT`. While there is no data (or a problem) it shows the
+  catalogue state in `ORANGE` instead: `NO STARLINK DATA YET`,
+  `WAITING FOR WIFI`, `DOWNLOADING ORBITS`, `DOWNLOAD FAILED: HTTP 403`,
+  `NO NEW DATA - RETRY IN 2H`,
+  `NEEDS WIFI FOR DATA`, `ORBITS OUT OF DATE`.
+- **Tracking:** the top pill turns `PEACH` with the satellite's name in black
+  (`SIGNAL LOST` if it drops out of the data); under it at y 66, `ICE` on a
+  backing: `EL 49  715 KM  SUNLIT` (or `IN SHADOW`, `BELOW HORIZON`). A
+  `PEACH` ring (radius 5-7) marks it. Body names keep clear of both captions.
+- **Tap:** the nearest satellite within 14 px is tracked; otherwise as on the
+  sky screen.
+- **Ring:** the zoom gauge, as on the sky screen.
+
+## 5e-3. Facts
+
+```
+                ( STAR TREK FACTS )                VIOLET pill x 104-256, y 42-63
+                 RECORD 12 OF 68                   y 70 (TAN, 1 x 2)
+           STAR TREK FIRST AIRED ON NBC            first line ORANGE, the rest PEACH,
+          ON 8 SEPTEMBER 1966. THE FIRST           centred, word-wrapped to the circle
+                      ...
+            ( NEXT )   (  MENU  )                  ORANGE and LILAC pills, as the stopwatch's buttons
+```
+
+- **Text:** y 94-268, each line no wider than the circle of radius 150 allows
+  at its height, less 8 px each side. The largest lettering that fits: 2 x 3
+  (line spacing 27), else 1 x 3 (27), else 1 x 2 (19). Shown in capitals.
+- **Buttons:** tap areas as the stopwatch's: NEXT x 80-180, MENU x 180-280,
+  y 270-330.
+- **Ring:** the seconds, as on the digital clock.
 ## 5f. Switching screens
 
 A slide moves the current screen out and the next one in. Left and right

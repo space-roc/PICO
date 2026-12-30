@@ -3,10 +3,12 @@
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <esp_random.h>
 #include <esp_sntp.h>
 #include <sys/time.h>
 #include "InputEvent.h"
@@ -14,20 +16,22 @@
 #include "SkyPositions.h"
 #include "WatchConfig.h"
 #include "WatchFace.h"
+#include "SatService.h"
 #include "wifi_secrets.h"
 
-// LCARS-style clock, stopwatch, countdown timer and sky map for the Waveshare
-// ESP32-S3-Knob-Touch-LCD-1.8.
+// LCARS-style clock, stopwatch, countdown timer, sky map, Starlink tracker and
+// Star Trek facts for the Waveshare ESP32-S3-Knob-Touch-LCD-1.8.
 // Ported from projects/18-star-trek-lcars (ESP32-S3-Touch-LCD-1.46B).
 // Time comes from NTP over Wi-Fi (every RESYNC_HOURS) or from USB (set-time.ps1).
 //
 // Screens: swipe up from any app for the rotary menu, tap an app to open it,
 // swipe down to go back. In the clock, swipe left or right for the other face.
-// The knob does not change screens: on the sky screen it zooms, on the timer
-// it sets the time (onKnobTurn()).
+// The knob does not change screens: on the sky and Starlink screens it zooms,
+// on the timer it sets the time (onKnobTurn()).
 static_assert(face::SIZE == board::WIDTH && face::SIZE == board::HEIGHT, "Face and panel sizes differ");
 constexpr uint32_t STILL_FRAME_MS = 100;    // Digital clock, menu, stopped stopwatch.
 constexpr uint32_t MOVING_FRAME_MS = 50;    // Sweeping second hand, running stopwatch.
+constexpr uint32_t SATS_FRAME_MS = 200;     // Starlink screen: the dots move smoothly at 5 frames a second.
 constexpr uint32_t SLIDE_MS = 320;          // Length of the slide animation.
 constexpr size_t FRAME_BYTES = size_t(face::SIZE) * face::SIZE * sizeof(uint16_t);
 constexpr size_t STRIP_BYTES = size_t(face::SIZE) * board::STRIP_ROWS * sizeof(uint16_t);
@@ -43,17 +47,33 @@ int timerField = countdown::MINUTES;     // Field the knob sets on the timer scr
 uint32_t alarmStartedMs = 0, nextBuzzMs = 0;
 constexpr uint32_t ALARM_BUZZ_EVERY_MS = 2000, ALARM_BUZZ_FOR_MS = 60000;
 
+// Sky and Starlink screens: where each points (set by drags, taps and the
+// knob) and its STARS button. Both start on the whole sky, north at the top.
+struct Aim {
+  float az = 180, alt = 90, fov = sky::FOV_MAX;
+  bool stars = true;
+};
+Aim skyAim, satAim{180, 90, sky::FOV_MAX, false};
+bool skyLike(face::View v) { return v == face::View::Sky || v == face::View::Sats; }
+Aim& aim() { return view == face::View::Sats ? satAim : skyAim; }
+
+// Starlink screen: the satellite being tracked (catalogue number, 0 = none).
+uint32_t satTracked = 0;
+int satTrackedIndex = -1;
+volatile bool satWifiWanted = false, satWifiGaveUp = false, satDownloadNow = false;  // See SatService.h.
+
+int factIndex = 0;  // Facts screen.
+
 face::View clockView() { return analogueFace ? face::View::Analogue : face::View::Digital; }
 face::View appView(int app) {
   if (app == face::MENU_STOPWATCH) return face::View::Stopwatch;
   if (app == face::MENU_SKY) return face::View::Sky;
   if (app == face::MENU_TIMER) return face::View::Timer;
+  if (app == face::MENU_SATS) return face::View::Sats;
+  if (app == face::MENU_FACTS) return face::View::Facts;
   return clockView();
 }
 
-// Sky screen: where it points (set by drags, taps and the knob).
-float skyAz = 180, skyAlt = 90, skyFov = sky::FOV_MAX;  // Whole sky, north at the top.
-bool skyStars = true;  // STARS button.
 
 // Display pipeline: the main loop draws into one frame buffer (in PSRAM)
 // while the display task sends the other to the panel. The display task
@@ -73,6 +93,7 @@ face::Renderer renderer;  // Caches each face's static layer; see WatchFace.h.
 volatile bool syncArrived = false;  // Set by the SNTP callback (another task).
 volatile bool clockReady = false;   // Read by the sky task.
 bool wifiActive = false, everSynced = false, showUtc = START_IN_UTC;
+bool ntpPending = false;  // This Wi-Fi session is still waiting for the time.
 face::Source source = face::Source::None;
 uint32_t wifiStartedMs = 0, nextSyncMs = 0;
 time_t lastSyncEpoch = 0;
@@ -147,6 +168,7 @@ void startSync() {
   configTzTime(TIMEZONE, NTP_SERVER_1, NTP_SERVER_2);
   wifiStartedMs = millis();
   wifiActive = true;
+  ntpPending = true;
   Serial.println("Wi-Fi on: requesting NTP time.");
 }
 
@@ -157,24 +179,41 @@ void stopWifi() {
   wifiActive = false;
 }
 
+// Wi-Fi is on only while something needs it: the time sync, or a Starlink
+// download (satWifiWanted, from the satellite task). It goes off when both
+// are done, or after WIFI_MAX_ON_SECONDS whatever is running.
 void pollSync() {
   uint32_t now = millis();
   if (wifiActive) {
-    if (syncArrived) {
-      stopWifi();
+    bool late = now - wifiStartedMs > WIFI_TIMEOUT_SECONDS * 1000UL;
+    if (ntpPending && syncArrived) {
+      ntpPending = false;
       clockReady = everSynced = true;
       source = face::Source::Ntp;
       lastSyncEpoch = time(nullptr);
       nextSyncMs = now + RESYNC_HOURS * 3600000UL;
-      Serial.println("TIME OK: NTP synchronised; Wi-Fi off until next sync.");
+      Serial.println("TIME OK: NTP synchronised.");
       showNotice("NTP SYNC COMPLETE");
-    } else if (now - wifiStartedMs > WIFI_TIMEOUT_SECONDS * 1000UL) {
-      stopWifi();
+    } else if (ntpPending && late) {
+      ntpPending = false;
       nextSyncMs = now + RETRY_MINUTES * 60000UL;
       Serial.println("Wi-Fi time unavailable; will retry. USB time still works (set-time.ps1).");
       showNotice("NTP SYNC FAILED");
     }
-  } else if (wifiConfigured() && chrono_util::reached(now, nextSyncMs)) {
+    if (satWifiWanted && late && WiFi.status() != WL_CONNECTED) satWifiGaveUp = true;
+    // A few seconds' grace once nothing needs it: the satellite task asks for
+    // a download as soon as the first time sync sets the clock.
+    static uint32_t lastNeededMs = 0;
+    if (ntpPending || satWifiWanted) lastNeededMs = now;
+    if (now - lastNeededMs > 3000) {
+      stopWifi();
+      Serial.println("Wi-Fi off until next needed.");
+    } else if (now - wifiStartedMs > WIFI_MAX_ON_SECONDS * 1000UL) {
+      satWifiGaveUp = true;
+      stopWifi();
+      Serial.println("Wi-Fi on too long; turned off.");
+    }
+  } else if (wifiConfigured() && (chrono_util::reached(now, nextSyncMs) || satWifiWanted)) {
     startSync();
   }
 }
@@ -191,6 +230,8 @@ struct SkySnapshot {
   float az[face::SKY_BODIES] = {}, alt[face::SKY_BODIES] = {};
   bool starsValid = false;
   float starMatrix[9] = {};  // J2000 to east/north/up, for the stars.
+  bool sunValid = false;
+  float sunTeme[3] = {};     // Unit vector to the Sun, for satellite shadows.
   uint32_t generation = 0;   // Counts updates, so the sky picture is redrawn.
 };
 SkySnapshot skyShared;
@@ -211,6 +252,7 @@ void skyTask(void*) {
       snap.valid = ok;
       snap.starsValid = SkyPositions::starMatrix(utcNow, OBSERVER_LATITUDE, OBSERVER_LONGITUDE,
                                                  OBSERVER_HEIGHT_METRES, snap.starMatrix);
+      snap.sunValid = SkyPositions::sunTeme(utcNow, snap.sunTeme);
       static uint32_t generation = 0;
       snap.generation = ++generation;
       snap.computedMs = millis();
@@ -395,7 +437,7 @@ void serialCommands() {
       int dx = 0, dy = 0;  // Same as dragging a finger by dx dy (sky screen only).
       if (sscanf(buffer + 2, "%d %d", &dx, &dy) == 2 && abs(dx) <= 360 && abs(dy) <= 360) {
         if (dragMode) addDrag(dx, dy);
-        else Serial.println("Drag ignored: only on the sky screen.");
+        else Serial.println("Drag ignored: only on the sky and Starlink screens.");
       } else {
         Serial.println("Invalid drag: use G dx dy (-360 to 360).");
       }
@@ -415,6 +457,11 @@ void serialCommands() {
       } else {
         Serial.println("Invalid tap: use P x y (0-359).");
       }
+    } else if (!overflow && strcmp(buffer, "L") == 0) {
+      // Download Starlink orbits now. Sparingly: CelesTrak blocks addresses
+      // that download more often than every 2 hours.
+      satDownloadNow = true;
+      Serial.println(wifiConfigured() ? "Starlink download requested." : "No Wi-Fi configured: cannot download.");
     } else if (!overflow && strcmp(buffer, "D") == 0) {
       debugOutput = !debugOutput;
       Serial.println(debugOutput ? "Debug reports on" : "Debug reports off");
@@ -461,10 +508,11 @@ void buildState(face::State& s) {
   s.swLastLapMs = stopwatchState.lastLapMs;
   s.swLapCount = stopwatchState.lapCount;
   s.swRunning = stopwatchState.running;
-  s.skyAz = skyAz;
-  s.skyAlt = skyAlt;
-  s.skyFov = skyFov;
-  s.skyStars = skyStars;
+  const Aim& a = view == face::View::Sats ? satAim : skyAim;
+  s.skyAz = a.az;
+  s.skyAlt = a.alt;
+  s.skyFov = a.fov;
+  s.skyStars = a.stars;
   SkySnapshot snap;
   portENTER_CRITICAL(&skyLock);
   snap = skyShared;
@@ -475,6 +523,28 @@ void buildState(face::State& s) {
   s.skyStarsValid = clockReady && snap.starsValid;
   memcpy(s.skyMatrix, snap.starMatrix, sizeof snap.starMatrix);
   s.skyGeneration = snap.generation;
+  s.satStore = &satservice::store;
+  s.satUtc = double(tv.tv_sec) + tv.tv_usec * 1e-6;
+  s.satSunValid = clockReady && snap.sunValid;
+  memcpy(s.satSun, snap.sunTeme, sizeof s.satSun);
+  s.satSelected = satTracked;
+  s.satSelectedIndex = satTrackedIndex;
+  satservice::status(s.satStatus, sizeof s.satStatus);
+  s.obsLat = OBSERVER_LATITUDE;
+  s.obsLon = OBSERVER_LONGITUDE;
+  s.obsHeight = OBSERVER_HEIGHT_METRES;
+  s.factIndex = factIndex;
+  // Tracking a satellite: the view follows it.
+  sat::Look tracked;
+  int index = -1;
+  if (view == face::View::Sats && satTracked && s.skyValid && face::satSelectedLook(s, tracked, &index)) {
+    satTrackedIndex = s.satSelectedIndex = index;
+    float alt = asinf(fmaxf(-1, fminf(1, tracked.u))) / sky::DEG;
+    if (fabsf(alt) < 89) satAim.az = sky::wrapAzimuth(atan2f(tracked.e, tracked.n) / sky::DEG);
+    satAim.alt = alt;
+    s.skyAz = satAim.az;
+    s.skyAlt = satAim.alt;
+  }
   s.tmLeftMs = countdownState.remaining(ms);
   s.tmSetMs = countdownState.setMs;
   s.tmRunning = countdownState.running;
@@ -496,8 +566,11 @@ void buildState(face::State& s) {
   if (notice[0] && int32_t(noticeUntil - millis()) > 0) {
     strcpy(s.status, notice);
     s.statusColour = lcars::PEACH;
-  } else if (wifiActive) {
+  } else if (wifiActive && ntpPending) {
     strcpy(s.status, "WIFI TIME SYNC");
+    s.statusColour = lcars::ORANGE;
+  } else if (wifiActive) {
+    strcpy(s.status, "WIFI STARLINK DATA");
     s.statusColour = lcars::ORANGE;
   } else if (!clockReady) {
     strcpy(s.status, wifiConfigured() ? "NTP SYNC FAILED - RETRYING" : "SET TIME VIA USB");
@@ -522,6 +595,8 @@ const char* viewName(face::View v) {
     case face::View::Stopwatch: return "stopwatch";
     case face::View::Sky: return "sky";
     case face::View::Timer: return "timer";
+    case face::View::Sats: return "starlink";
+    case face::View::Facts: return "facts";
   }
   return "?";
 }
@@ -535,7 +610,7 @@ void render() {
   uint32_t t0 = micros();
   renderer.draw(px, s);
   uint32_t drawn = micros() - t0;
-  if (view == face::View::Sky) reportSkyProfile();
+  if (skyLike(view)) reportSkyProfile();
   showBackBuffer();
   frames++;
   drawTotal += drawn;
@@ -589,9 +664,19 @@ void showScreen(face::View next, face::Slide dir) {
 //            MENU: back to the menu (swipes drag the sky, so they cannot)
 //   timer    tap HRS/MIN/SEC, turn the knob to set it; START/PAUSE/RESUME,
 //            RESET; when the time is up it flashes and buzzes, tap to stop
+//   starlink as the sky, and tap a satellite to track it (the view follows
+//            it); a drag, or a tap elsewhere, stops tracking
+//   facts    opens on a random fact; NEXT: another; MENU: back to the menu
+
+// A random fact, never the one showing.
+void pickFact() {
+  factIndex = (factIndex + 1 + int(esp_random() % uint32_t(facts::COUNT - 1))) % facts::COUNT;
+  Serial.printf("Fact %d of %d\n", factIndex + 1, facts::COUNT);
+}
 
 void openApp(int app) {
   currentApp = app;
+  if (app == face::MENU_FACTS) pickFact();
   showScreen(appView(app), face::Slide::Down);
 }
 
@@ -600,7 +685,10 @@ bool redrawNow = false;  // Draw on the next pass of loop(), not at the next fra
 // After the sky view changes: show it at once and report it.
 void skyChanged(bool report = true) {
   redrawNow = true;
-  if (report) Serial.printf("Sky: az %.1f alt %.1f fov %.1f, stars %s\n", skyAz, skyAlt, skyFov, skyStars ? "on" : "off");
+  const Aim& a = aim();
+  if (report)
+    Serial.printf("%s: az %.1f alt %.1f fov %.1f, stars %s\n", view == face::View::Sats ? "Starlink" : "Sky", a.az,
+                  a.alt, a.fov, a.stars ? "on" : "off");
 }
 
 // Debug report of the last sky layer rebuild, split into its stages.
@@ -619,7 +707,7 @@ void handleSwipe(face::Slide dir) {
     if (dir == face::Slide::Down) openApp(currentApp);
     return;
   }
-  if (view == face::View::Sky) return;  // Swipes drag the sky there (see touchTask).
+  if (skyLike(view)) return;  // Swipes drag the sky there (see touchTask).
   if (dir == face::Slide::Up) {
     showScreen(face::View::Menu, face::Slide::Up);
   } else if ((dir == face::Slide::Left || dir == face::Slide::Right) &&
@@ -661,42 +749,61 @@ void handleTap(int x, int y, uint32_t ms) {
       countdownState.reset();
       Serial.println("Timer: reset");
     }
-  } else if (view == face::View::Sky) {
+  } else if (view == face::View::Facts) {
+    int button = face::factButtonAt(x, y);
+    if (button == face::FACT_NEXT) {
+      pickFact();
+      redrawNow = true;
+    } else if (button == face::FACT_MENU) {
+      showScreen(face::View::Menu, face::Slide::Up);
+    }
+  } else if (skyLike(view)) {
+    const bool sats = view == face::View::Sats;
+    Aim& a = aim();
     int button = face::skyButtonAt(x, y);
     if (button == face::SKY_MENU) {
       showScreen(face::View::Menu, face::Slide::Up);
       return;
     }
     if (button == face::SKY_RESET) {  // Back to the whole sky.
-      skyAz = 180; skyAlt = 90; skyFov = sky::FOV_MAX;
+      a.az = 180; a.alt = 90; a.fov = sky::FOV_MAX;
+      if (sats) satTracked = 0;
       skyChanged();
       return;
     }
     if (button == face::SKY_STARS) {
-      skyStars = !skyStars;
+      a.stars = !a.stars;
       skyChanged();
       return;
     }
-    // Centre on the body tapped, else a named star or deep-sky object near
-    // the tap, else the point tapped.
+    // Starlink: track the satellite tapped. Otherwise centre on the body
+    // tapped, else a named star or deep-sky object near the tap, else the
+    // point tapped.
     face::State s;
     buildState(s);
-    int body = face::skyBodyAt(s, x, y);
     float az, alt;
     const char* object = nullptr;
-    if (body >= 0) {
-      skyAz = s.skyBodyAz[body];
-      skyAlt = s.skyBodyAlt[body];
+    int index = -1;
+    uint32_t picked = sats ? face::satAt(s, x, y, &index) : 0;
+    if (sats) satTracked = 0;
+    int body = face::skyBodyAt(s, x, y);
+    if (picked) {
+      satTracked = picked;
+      satTrackedIndex = index;
+      Serial.printf("Starlink: tracking %.*s\n", sat::NAME_LEN, satservice::store.names[index]);
+    } else if (body >= 0) {
+      a.az = s.skyBodyAz[body];
+      a.alt = s.skyBodyAlt[body];
       Serial.printf("Sky: centred on %s\n", face::SKY_NAMES[body]);
     } else if ((object = face::skyObjectAt(s, x, y, az, alt)) != nullptr) {
-      if (fabsf(alt) < 89) skyAz = az;
-      skyAlt = alt;
+      if (fabsf(alt) < 89) a.az = az;
+      a.alt = alt;
       Serial.printf("Sky: centred on %s\n", object);
     } else if (face::length(x + 0.5f - face::CENTER, y + 0.5f - face::CENTER) > 10 &&
                face::skyPointAt(s, x, y, az, alt)) {
       // Near straight up or down, keep the azimuth so the picture does not spin.
-      if (fabsf(alt) < 89) skyAz = az;
-      skyAlt = alt;
+      if (fabsf(alt) < 89) a.az = az;
+      a.alt = alt;
     } else {
       return;
     }
@@ -708,8 +815,8 @@ void handleTap(int x, int y, uint32_t ms) {
 // free for a future use. step is +1 for a click one way and -1 for the other
 // (see KNOB_REVERSE); +1 zooms in.
 void onKnobTurn(int step) {
-  if (view == face::View::Sky) {
-    skyFov = sky::zoom(skyFov, step);
+  if (skyLike(view)) {
+    aim().fov = sky::zoom(aim().fov, step);
     skyChanged();
   } else if (view == face::View::Timer && !countdownState.running && !countdownState.finished) {
     countdownState.adjust(timerField, step);
@@ -746,14 +853,19 @@ void applyDrag() {
   int dx = dragDx, dy = dragDy;
   dragDx = dragDy = 0;
   portEXIT_CRITICAL(&dragLock);
-  if ((dx || dy) && view == face::View::Sky) {
-    sky::pan(skyAz, skyAlt, skyFov, float(dx), float(dy), face::SKY_R);
+  if ((dx || dy) && skyLike(view)) {
+    if (view == face::View::Sats && satTracked) {
+      satTracked = 0;  // Dragging takes over from tracking.
+      Serial.println("Starlink: tracking stopped");
+    }
+    Aim& a = aim();
+    sky::pan(a.az, a.alt, a.fov, float(dx), float(dy), face::SKY_R);
     skyChanged(debugOutput);
   }
 }
 
 void handleInput() {
-  dragMode = view == face::View::Sky;
+  dragMode = skyLike(view);
   applyDrag();
   InputEvent e;
   while (xQueueReceive(inputQueue, &e, 0) == pdTRUE) {
@@ -836,6 +948,7 @@ void setup() {
 
   face::panelByteSwap = true;  // Draw in the panel's byte order.
   face::profileClock = [] { return uint32_t(micros()); };
+  face::cacheAlloc = [](size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); };
   // Build every screen's static layer now, so the first switch does not wait.
   for (int v = 0; v < face::VIEW_COUNT; v++) {
     face::State warm;
@@ -846,15 +959,21 @@ void setup() {
   xTaskCreatePinnedToCore(displayTask, "display", 4096, nullptr, 3, nullptr, 0);
   xTaskCreate(touchTask, "touch", 4096, nullptr, 2, nullptr);
   xTaskCreate(knobTask, "knob", 2048, nullptr, 2, nullptr);
-  xTaskCreatePinnedToCore(skyTask, "sky", 16384, nullptr, 1, nullptr, 0);
+  // Stack in PSRAM: this task never writes flash, and the internal RAM is
+  // needed for the TLS download of Starlink orbits.
+  xTaskCreatePinnedToCoreWithCaps(skyTask, "sky", 16384, nullptr, 1, nullptr, 0, MALLOC_CAP_SPIRAM);
+  xTaskCreatePinnedToCore(satservice::task, "sats", 16384, nullptr, 1, nullptr, 0);
 
   // If loop() ever stalls for 5 s, reset (and print where it was stuck).
   enableLoopWDT();
+  Serial.printf("Internal RAM: %u bytes free, largest block %u\n",
+                unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
   if (wifiConfigured()) startSync();
   else Serial.println("Wi-Fi not configured. Set time with set-time.ps1.");
   Serial.println("Commands (newline): T <Unix seconds> = set UTC, S = sync now, U = toggle UTC/local, "
                  "F/R/M/B = swipe left/right/up/down, P x y = tap, K n = knob clicks, G dx dy = drag, "
-                 "D = touch/knob/frame debug reports.");
+                 "L = download Starlink orbits now, D = touch/knob/frame debug reports.");
 }
 
 void loop() {
@@ -865,7 +984,8 @@ void loop() {
   pollSync();
   pollCountdown();
   bool moving = view == face::View::Analogue || (view == face::View::Stopwatch && stopwatchState.running);
-  if (redrawNow || millis() - lastFrame >= (moving ? MOVING_FRAME_MS : STILL_FRAME_MS)) {
+  uint32_t interval = view == face::View::Sats ? SATS_FRAME_MS : (moving ? MOVING_FRAME_MS : STILL_FRAME_MS);
+  if (redrawNow || millis() - lastFrame >= interval) {
     lastFrame = millis();
     redrawNow = false;
     render();

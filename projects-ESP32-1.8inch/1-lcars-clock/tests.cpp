@@ -1,6 +1,8 @@
 // Host tests for the calendar helpers and the watch face drawing code.
 // Run test.ps1. Pass a folder to also write preview BMPs:  tests.exe <folder>
 #include <algorithm>
+#include <array>
+#include <string>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +10,7 @@
 #include <vector>
 #include "SkyPositions.h"
 #include "WatchFace.h"
+#include "CatalogCsv.h"
 
 static int failures = 0;
 #define CHECK(cond) do { if (!(cond)) { std::printf("FAIL line %d: %s\n", __LINE__, #cond); failures++; } } while (0)
@@ -273,6 +276,195 @@ static void testSlide() {
   CHECK(slideEase(0) == 0 && slideEase(1) == 1 && slideEase(0.5f) > 0.5f);
 }
 
+// ---- Starlink and facts ---------------------------------------------------------
+
+// A Starlink-like orbit (made up, not a real satellite): 550 km, 53 degrees.
+static OrbitElements testOrbit(double epoch, double raan, double anomaly, double inclination = 53.05,
+                               uint32_t id = 90001) {
+  OrbitElements e{};
+  e.epoch = epoch;
+  e.meanMotion = 15.06; e.eccentricity = 0.00015; e.inclination = inclination;
+  e.raan = raan; e.argument = 90; e.anomaly = anomaly;
+  e.bstar = 0.0002; e.ndot = 1e-5; e.nddot = 0;
+  e.id = id;
+  std::snprintf(e.name, sizeof e.name, "STARLINK-%u", unsigned(id));
+  return e;
+}
+
+// SGP4 position and velocity at utc for elements e.
+static bool sgp4At(const OrbitElements& e, double utc, double r[3], double v[3]) {
+  std::vector<unsigned char> state(orbitStateSize());
+  return orbitInit(&e, state.data()) && orbitPropagate(state.data(), utc, r, v);
+}
+
+// Test satellites over a store: Starlink-like shells round the Earth.
+struct TestConstellation {
+  std::vector<sat::Record> records;
+  std::vector<std::array<char, sat::NAME_LEN>> names;
+  sat::Store store;
+  void build(double utc) {
+    struct Shell { double inc; int planes, perPlane; };
+    const Shell shells[] = {{53.05, 72, 22}, {43.0, 36, 22}, {70.0, 36, 20}, {97.6, 20, 20}};
+    uint32_t id = 44000;
+    for (const Shell& sh : shells)
+      for (int p = 0; p < sh.planes; p++)
+        for (int k = 0; k < sh.perPlane; k++) {
+          OrbitElements e = testOrbit(utc - 3600, p * 360.0 / sh.planes, std::fmod(k * 360.0 / sh.perPlane + p * 3.1, 360.0),
+                                      sh.inc, id++);
+          double r[3], r1[3], v[3];
+          double v1[3];
+          if (!sgp4At(e, utc, r, v) || !sgp4At(e, utc + sat::RATE_SPAN_S, r1, v1)) continue;
+          sat::Record rec = sat::makeRecord(r, v, r1, sat::RATE_SPAN_S, uint32_t(utc), e.id);
+          records.push_back(rec);
+          std::array<char, sat::NAME_LEN> n{};
+          std::snprintf(n.data(), n.size(), "%s", e.name);
+          names.push_back(n);
+        }
+    store.records = records.data();
+    store.names = reinterpret_cast<char(*)[sat::NAME_LEN]>(names.data());
+    store.count = int(records.size());
+  }
+};
+
+static void testSatellites() {
+  using namespace sat;
+  const double t0 = double(utcSeconds(2026, 12, 26, 21, 0));
+  // Moving a record along its orbit stays close to SGP4 for 15 minutes.
+  OrbitElements e = testOrbit(t0 - 2 * 86400, 40, 10);
+  double r[3], r1[3], v[3];
+  double v1[3];
+  CHECK(sgp4At(e, t0, r, v) && sgp4At(e, t0 + RATE_SPAN_S, r1, v1));
+  Record rec = makeRecord(r, v, r1, RATE_SPAN_S, uint32_t(t0), e.id);
+  const double ahead[] = {0, 60, 300, 450, 600};
+  const double limitKm[] = {0.01, 0.1, 0.6, 1.5, 3};
+  for (int i = 0; i < 5; i++) {
+    double r2[3], v2[3];
+    float p[3];
+    CHECK(sgp4At(e, t0 + ahead[i], r2, v2));
+    CHECK(positionAt(rec, t0 + ahead[i], p));
+    double d = std::sqrt((p[0] - r2[0]) * (p[0] - r2[0]) + (p[1] - r2[1]) * (p[1] - r2[1]) + (p[2] - r2[2]) * (p[2] - r2[2]));
+    if (d > limitKm[i]) std::printf("  extrapolated %g s: %.3f km from SGP4\n", ahead[i], d);
+    CHECK(d <= limitKm[i]);
+  }
+  float p[3];
+  CHECK(!positionAt(rec, t0 + MAX_EXTRAPOLATE_S + 1, p));  // Too old: hidden.
+
+  // Compact (float) elements stay within a kilometre of the full ones.
+  OrbitElements back = expand(compact(e));
+  double rc[3], vc[3];
+  CHECK(sgp4At(back, t0, rc, vc));
+  double dc = std::sqrt((rc[0] - r[0]) * (rc[0] - r[0]) + (rc[1] - r[1]) * (rc[1] - r[1]) + (rc[2] - r[2]) * (rc[2] - r[2]));
+  CHECK(dc < 1.0);
+
+  // Sidereal angle: 280.46 degrees at J2000 noon.
+  CHECK(near(float(sidereal(946728000) * 180 / 3.14159265358979), 280.460618f, 1e-4f));
+  // A satellite 550 km straight above an observer at 0 N 0 E.
+  double g = sidereal(t0);
+  double above[3] = {(6378.137 + 550) * std::cos(g), (6378.137 + 550) * std::sin(g), 0};
+  double along[3] = {-std::sin(g) * 7.6, std::cos(g) * 7.6, 0};
+  auto recordFrom = [&](const double* pos, const double* vel, uint32_t id) {
+    double later[3] = {pos[0] + vel[0], pos[1] + vel[1], pos[2] + vel[2]};  // One second on.
+    return makeRecord(pos, vel, later, 1, uint32_t(t0), id);
+  };
+  Record overhead = recordFrom(above, along, 1);
+  Frame f(t0, 0, 0, 0, nullptr);
+  Look l;
+  CHECK(look(overhead, f, true, l) && near(l.u, 1, 1e-4f) && near(l.range, 550, 0.1f));
+  // Seen from the other side of the Earth it is below the horizon.
+  Frame far(t0, 0, 180, 0, nullptr);
+  CHECK(!look(overhead, far, true, l));
+  CHECK(look(overhead, far, false, l) && l.u < -0.9f);
+  // Shadow: the Sun along +x; behind the Earth is dark, beside it is lit.
+  float sun[3] = {1, 0, 0};
+  double behind[3] = {-6928, 0, 0}, side[3] = {-6928, 6500, 0}, vel[3] = {0, 0, 7.6};
+  Frame lit(t0, 0, 0, 0, sun);
+  CHECK(look(recordFrom(behind, vel, 2), lit, false, l) && !l.lit);
+  CHECK(look(recordFrom(side, vel, 3), lit, false, l) && l.lit);
+
+  // Records: a write in progress (odd seq) or no position is skipped.
+  Record shared{};
+  Record copy;
+  CHECK(!readRecord(shared, copy));  // epoch 0.
+  writeRecord(shared, rec);
+  CHECK(readRecord(shared, copy) && copy.id == rec.id && copy.r[2] == rec.r[2] && shared.seq == 2);
+  shared.seq = 3;
+  CHECK(!readRecord(shared, copy));
+
+  // CelesTrak's CSV columns, as served for GROUP=starlink.
+  char header[] = "OBJECT_NAME,OBJECT_ID,EPOCH,MEAN_MOTION,ECCENTRICITY,INCLINATION,RA_OF_ASC_NODE,ARG_OF_PERICENTER,"
+                  "MEAN_ANOMALY,EPHEMERIS_TYPE,CLASSIFICATION_TYPE,NORAD_CAT_ID,ELEMENT_SET_NO,REV_AT_EPOCH,BSTAR,"
+                  "MEAN_MOTION_DOT,MEAN_MOTION_DDOT";
+  char row[] = "STARLINK-1008,2019-074B,2026-12-26T08:12:34.123456,15.06391234,.0001234,53.0541,123.4567,89.1234,"
+               "270.9876,0,U,44714,999,12345,.00012345,.00001234,0";
+  CatalogCsv csv;
+  CHECK(csv.header(header));
+  OrbitElements parsed;
+  CHECK(csv.row(row, parsed) && parsed.id == 44714 && std::strcmp(parsed.name, "STARLINK-1008") == 0);
+  CHECK(near(float(parsed.inclination), 53.0541f, 1e-4f) && near(float(parsed.meanMotion), 15.0639123f, 1e-6f));
+
+  // Store lookup by catalogue number.
+  TestConstellation c;
+  c.build(t0);
+  CHECK(c.store.count > 3000);
+  CHECK(findId(c.store, c.records[100].id, 100) == 100);
+  CHECK(findId(c.store, c.records[100].id, 5) == 100);
+  CHECK(findId(c.store, 1, 5) == -1);
+
+  // On screen: some are up, a tap on one picks it, and tracking finds it.
+  face::State s;
+  s.view = face::View::Sats;
+  s.skyValid = true;
+  s.satStore = &c.store;
+  s.satUtc = t0;
+  int up = face::forEachSatellite(s, face::skyView(s), [](int, const Record&, const Look&, float, float, bool) {});
+  CHECK(up > 50 && up < c.store.count / 3);
+  float tx = 0, ty = 0;
+  uint32_t want = 0;
+  face::forEachSatellite(s, face::skyView(s), [&](int, const Record& r, const Look& lk, float x, float y, bool in) {
+    if (in && !want && lk.u > 0.5f) { want = r.id; tx = x; ty = y; }
+  });
+  CHECK(want != 0);
+  int index = -1;
+  CHECK(face::satAt(s, int(tx), int(ty), &index) == want);
+  s.satSelected = want;
+  CHECK(face::satSelectedLook(s, l) && l.u > 0.45f);
+}
+
+static void testFacts() {
+  using namespace face;
+  CHECK(facts::COUNT >= 50);
+  std::vector<uint16_t> px(SIZE * SIZE);
+  for (int i = 0; i < facts::COUNT; i++) {
+    const char* t = facts::TEXT[i];
+    // Every character is one the font can draw (only spaces are blank).
+    for (const char* c = t; *c; c++) {
+      char u = *c >= 'a' && *c <= 'z' ? char(*c - 32) : *c;
+      const uint8_t* g = glyph(u);
+      bool blank = !(g[0] | g[1] | g[2] | g[3] | g[4]);
+      if (blank != (u == ' ')) { std::printf("  fact %d: cannot draw '%c'\n", i + 1, *c); failures++; }
+    }
+    FactLayout L;
+    bool fits = layoutFactBest(t, L);
+    if (!fits) std::printf("  fact %d does not fit\n", i + 1);
+    CHECK(fits);
+    // Every word is shown, in order, nothing lost at line ends.
+    std::string joined;
+    for (int k = 0; k < L.lines; k++) {
+      if (k) joined += ' ';
+      joined.append(t + L.start[k], L.len[k]);
+    }
+    CHECK(joined == t);
+    // Lines sit inside the circle and above the buttons.
+    for (int k = 0; k < L.lines; k++) {
+      int y = L.y0 + k * L.lineH, w = L.len[k] * 6 * L.sx - L.sx;
+      float dy = std::max(std::fabs(y - CENTER), std::fabs(y + 7 * L.sy - CENTER));
+      CHECK(w / 2.0f <= std::sqrt(FACT_RADIUS * FACT_RADIUS - dy * dy));
+      CHECK(y >= FACT_TOP && y + 7 * L.sy <= FACT_BOTTOM);
+    }
+  }
+  CHECK(factButtonAt(136, 290) == FACT_NEXT && factButtonAt(224, 290) == FACT_MENU && factButtonAt(180, 180) == -1);
+}
+
 static void writeBmp(const char* path, const uint16_t* px) {
   const int size = face::SIZE, row = size * 3;  // 360 * 3 is a multiple of 4.
   unsigned char header[54] = {'B', 'M'};
@@ -415,6 +607,68 @@ static void writePreviews(const char* folder) {
   std::snprintf(path, sizeof path, "%s/preview-sky-cygnus.bmp", folder);
   writeBmp(path, px.data());
   s.skyAz = 180; s.skyAlt = 90; s.skyFov = sky::FOV_MAX;
+
+  // Starlink: made-up shells at the same time, dusk-ish lighting from the
+  // real Sun direction.
+  static TestConstellation constellation;
+  const double t0 = double(utcSeconds(2026, 12, 26, 17, 0));
+  constellation.build(t0);
+  positions.update(time_t(t0), 54.0, -1.2, 0.0);
+  for (int b = 0; b < SKY_BODIES; b++) {
+    s.skyBodyAz[b] = float(positions.bodies[b].azimuth);
+    s.skyBodyAlt[b] = float(positions.bodies[b].altitude);
+  }
+  SkyPositions::starMatrix(time_t(t0), 54.0, -1.2, 0.0, s.skyMatrix);
+  s.satSunValid = SkyPositions::sunTeme(time_t(t0), s.satSun);
+  s.view = View::Sats;
+  s.satStore = &constellation.store;
+  s.satUtc = t0;
+  s.skyStars = false;
+  drawFace(px.data(), s);
+  std::snprintf(path, sizeof path, "%s/preview-sats.bmp", folder);
+  writeBmp(path, px.data());
+  // Tracking one, zoomed in on it.
+  uint32_t pick = 0;
+  sat::Look pl{};
+  forEachSatellite(s, skyView(s), [&](int, const sat::Record& r, const sat::Look& l, float, float, bool in) {
+    if (in && l.u > 0.6f && !pick) { pick = r.id; pl = l; }
+  });
+  s.satSelected = pick;
+  s.skyAz = sky::wrapAzimuth(std::atan2(pl.e, pl.n) / sky::DEG);
+  s.skyAlt = std::asin(pl.u) / sky::DEG;
+  s.skyFov = 30;
+  s.skyStars = true;
+  drawFace(px.data(), s);
+  std::snprintf(path, sizeof path, "%s/preview-sats-track.bmp", folder);
+  writeBmp(path, px.data());
+  sat::Store empty;
+  s.satStore = &empty;
+  s.satSelected = 0;
+  std::strcpy(s.satStatus, "DOWNLOADING ORBITS");
+  s.skyAz = 180; s.skyAlt = 90; s.skyFov = sky::FOV_MAX; s.skyStars = false;
+  drawFace(px.data(), s);
+  std::snprintf(path, sizeof path, "%s/preview-sats-nodata.bmp", folder);
+  writeBmp(path, px.data());
+
+  // Facts: the shortest and the longest.
+  int shortest = 0, longest = 0;
+  for (int i = 0; i < facts::COUNT; i++) {
+    if (std::strlen(facts::TEXT[i]) < std::strlen(facts::TEXT[shortest])) shortest = i;
+    if (std::strlen(facts::TEXT[i]) > std::strlen(facts::TEXT[longest])) longest = i;
+  }
+  s.view = View::Facts;
+  s.factIndex = shortest;
+  drawFace(px.data(), s);
+  std::snprintf(path, sizeof path, "%s/preview-facts-short.bmp", folder);
+  writeBmp(path, px.data());
+  s.factIndex = longest;
+  drawFace(px.data(), s);
+  std::snprintf(path, sizeof path, "%s/preview-facts-long.bmp", folder);
+  writeBmp(path, px.data());
+  s.factIndex = 36;  // LCARS.
+  drawFace(px.data(), s);
+  std::snprintf(path, sizeof path, "%s/preview-facts.bmp", folder);
+  writeBmp(path, px.data());
 
   State w;
   w.link = chrono_util::Link::Syncing; w.animMs = 1200;
@@ -737,6 +991,8 @@ int main(int argc, char** argv) {
   testStopwatch();
   testHitAreas();
   testSkyGeometry();
+  testSatellites();
+  testFacts();
   testSkyPositions();
   testSkyHits();
   testStars();

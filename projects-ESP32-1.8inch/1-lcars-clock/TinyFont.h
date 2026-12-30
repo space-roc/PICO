@@ -26,8 +26,20 @@ inline const uint8_t* glyph(char ch) {
   static const uint8_t blank[5]={0},dash[5]={8,8,8,8,8},
     colon[5]={0,0x36,0x36,0,0},dot[5]={0,0x60,0x60,0,0},
     slash[5]={0x60,0x10,0x08,0x04,0x03},
-    star[5]={0x14,0x08,0x3e,0x08,0x14};
+    star[5]={0x14,0x08,0x3e,0x08,0x14},
+    comma[5]={0,0x50,0x30,0,0},apostrophe[5]={0,0x05,0x03,0,0},
+    quote[5]={0,0x07,0,0x07,0},bang[5]={0,0,0x5f,0,0},
+    question[5]={0x02,0x01,0x51,0x09,0x06},open[5]={0,0x1c,0x22,0x41,0},
+    close[5]={0,0x41,0x22,0x1c,0},amp[5]={0x36,0x49,0x55,0x22,0x50};
   if(ch>='A' && ch<='Z') return letters[ch-'A'];
+  if(ch==',') return comma;
+  if(ch=='\'') return apostrophe;
+  if(ch=='"') return quote;
+  if(ch=='!') return bang;
+  if(ch=='?') return question;
+  if(ch=='(') return open;
+  if(ch==')') return close;
+  if(ch=='&') return amp;
   if(ch>='0' && ch<='9') return digits[ch-'0'];
   if(ch=='-') return dash;
   if(ch==':') return colon;

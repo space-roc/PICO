@@ -1,4 +1,4 @@
-# 1 - LCARS-style clock, stopwatch, timer and sky map
+# 1 - LCARS-style clock, stopwatch, timer, sky map, Starlink tracker and Star Trek facts
 
 The Star Trek LCARS-style clock from
 [projects/18-star-trek-lcars](../../projects/18-star-trek-lcars), ported to the
@@ -18,9 +18,9 @@ is in [0-factory-firmware-backup](../0-factory-firmware-backup).
   time source, ISO week, year). The same face as project 18.
 - **Clock, analogue:** LCARS pill-shaped hands with a sweeping second hand,
   curved LCARS bars, a minute track, date, stardate and status pills.
-- **Rotary menu:** four apps as coloured discs round a central hub (clock at
-  the top, stopwatch on the right, timer at the bottom, sky on the left), with
-  the time in the middle. The app you came from has a peach outline.
+- **Rotary menu:** six apps as coloured discs round a central hub (clockwise
+  from the top: clock, stopwatch, timer, sky, Starlink, facts), with the time
+  in the middle. The app you came from has a peach outline.
 - **Stopwatch:** MM:SS large with hundredths, the current lap and the last
   completed lap, and START/STOP and LAP/RESET buttons. The blocks show the
   hours, the state (`RDY`, `RUN`, `HLD`), the number of laps and the time of
@@ -51,6 +51,18 @@ is in [0-factory-firmware-backup](../0-factory-firmware-backup).
   looking straight up with north at the top (east is on the left, as when
   you lie on your back with your head to the north). Positions are
   recomputed every 5 seconds once the clock has the time.
+- **Starlink:** the same sky window (STARS starts off here), with every
+  Starlink satellite above the horizon as a dot: pale yellow in sunlight, dim
+  blue in the Earth's shadow. Sunlit ones are the ones you might see by eye,
+  in the hours after sunset and before dawn. The bottom line counts how many
+  are up and how many of those are sunlit. Tap a satellite to track it: the
+  view follows it across the sky, its name shows in the top pill and its
+  elevation, range and lighting under that. See
+  [Starlink satellites](#starlink-satellites).
+- **Facts:** a random Star Trek fact from a library of 68 kept on the board
+  (`Facts.h`), word-wrapped to fit the round screen in the largest lettering
+  that fits. Each time you open it you get a different one; NEXT picks
+  another.
 
 The layouts are drawn for the 360 × 360 screen. The sizes and positions are
 in [LCARS_SCHEMA.md](LCARS_SCHEMA.md).
@@ -78,10 +90,15 @@ in [LCARS_SCHEMA.md](LCARS_SCHEMA.md).
 | Sky | Tap the AZ/ALT pill | Back to the whole sky |
 | Sky | Tap STARS | Stars, constellations and deep-sky objects on or off (lit blue when on) |
 | Sky | Tap MENU | Open the menu. Swipes drag the sky there, so swipe up can't |
+| Starlink | All the sky controls | As on the sky screen (its own view and STARS setting) |
+| Starlink | Tap a satellite (within about 14 pixels) | Track it: the view follows it |
+| Starlink | Drag, tap elsewhere or tap the AZ/ALT pill | Stop tracking |
+| Facts | Tap NEXT | Another random fact |
+| Facts | Tap MENU, or swipe up | Open the menu |
 | Anywhere | BOOT: short press | Switch the clock between local time and UTC |
 | Anywhere | BOOT: hold 1.2 seconds, release | Sync with NTP now |
 
-The **knob doesn't change screens**. On the sky screen it zooms and on the
+The **knob doesn't change screens**. On the sky and Starlink screens it zooms and on the
 timer it sets the time; on the other screens its clicks reach
 `onKnobTurn()` in `LcarsClock.ino` and are not used yet.
 
@@ -104,7 +121,8 @@ Over serial (115200 baud, one command per line): `T <Unix seconds>` sets UTC,
 `S` syncs now, `U` switches between local time and UTC, `F`, `R`, `M` and `B`
 act as a swipe left, right, up and down, `P x y` acts as a tap at x, y (for
 example `P 88 180` taps the sky in the menu), `K n` acts as n knob clicks
-(negative for the other way), `G dx dy` acts as a drag on the sky, and
+(negative for the other way), `G dx dy` acts as a drag on the sky, `L`
+downloads the Starlink orbits now (see below), and
 `D` turns on debug reports (frame and slide times, sky drawing times, taps,
 knob clicks and touch strokes).
 
@@ -126,8 +144,9 @@ project 18). Run these from PowerShell in this folder:
 ```
 
 The first build (or test run) downloads [Astronomy Engine](https://github.com/cosinekitty/astronomy)
-(MIT licence) into `.deps/`, pinned to one revision and checked by SHA-256;
-later builds use that copy. The display driver is included in this folder.
+(MIT licence) and [SGP4](https://github.com/aholinch/sgp4) (Unlicense) into
+`.deps/`, each pinned to one revision and checked by SHA-256; later builds use
+that copy. The display driver is included in this folder.
 Close any serial monitor before you upload. Add `-KeepElf` to keep a copy of
 the compiled program in `.test-build\LcarsClock.elf`, for decoding a crash
 backtrace.
@@ -191,14 +210,55 @@ python sky_catalogue.py   # downloads the pinned data into .deps/celestial, writ
 .\build.ps1 -Port COM9 -Upload
 ```
 
+## Starlink satellites
+
+The positions are worked out on the board from **orbital elements** published
+by [CelesTrak](https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=csv)
+(about 10,000 Starlinks). They are predictions, not live sightings.
+
+- **Download:** over Wi-Fi, when the clock has the time and the saved set is
+  over 12 hours old (`SAT_REFRESH_HOURS` in `WatchConfig.h`). The clock turns
+  Wi-Fi on for it and off again afterwards, as it does for the time. The
+  data comes over HTTPS, checked against CelesTrak's certificate authority
+  (`CelestrakCA.h`). It is about 2 MB and takes under a minute.
+- **Kept in flash** (the board's 9 MB FAT partition, `starlink.bin`, about
+  0.7 MB), so the satellites show straight after a restart, even without
+  Wi-Fi. The first start with this version formats that partition: it held
+  nothing this clock used, and the factory firmware backup has its contents.
+- **Limits:** CelesTrak updates the data about every 2 hours and blocks
+  addresses that download more often, so the clock never tries more often
+  than every 2 hours, and waits a day after a refusal (HTTP 403). A 403
+  that only says there is no new data since the last download is not a
+  refusal: it tries again 2 hours later. Serial `L` downloads at once
+  whatever the timers say: use it sparingly.
+- **Download speed:** the CSV (about 2 MB) is read from the TLS connection
+  in 4 KB blocks. The TLS buffers need about 50 KB of internal RAM, so the
+  sky task's stack and the glyph cache live in PSRAM; the start-up report
+  `Internal RAM: N bytes free` shows what is left.
+- **Without Wi-Fi** there is no way to load the data yet; the screen says
+  `NEEDS WIFI FOR DATA`.
+- **Old data:** orbits whose elements are over 7 days old are hidden (the
+  screen says `ORBITS OUT OF DATE` if all are).
+
+How it is worked out: SGP4 (the standard model for these elements) runs in
+double precision, which this chip does in software, so a background task on
+the second core runs it for each satellite in turn, about every 30 seconds.
+For each one it stores the position, the plane and rate of its orbit and how
+fast its height is changing; every frame (5 a second) the screen moves each
+satellite along its orbit to the current time in fast single precision. The
+PC tests check this against SGP4: within 0.1 km after a minute, 0.6 km after
+5 minutes. A satellite whose last SGP4 position is over 10 minutes old is
+hidden. Sunlight uses a cylindrical Earth shadow (no penumbra). Satellites
+that have just been launched or are manoeuvring can be further off than this.
+
 ## Wi-Fi time
 
 `wifi_secrets.h` was copied from project 18, so it uses the same network. To
 change it, edit `wifi_secrets.h` (or copy `wifi_secrets.example.h` to start
 again), then rebuild and upload. `wifi_secrets.h` is ignored by Git.
 
-At startup the clock turns Wi-Fi on, gets the time from NTP and turns Wi-Fi off
-again. It repeats this every 6 hours, and retries after 15 minutes if an
+At startup the clock turns Wi-Fi on, gets the time from NTP (and Starlink
+orbits when due) and turns Wi-Fi off again. It repeats this every 6 hours, and retries after 15 minutes if an
 attempt fails. These values, the time zone (UK GMT/BST) and the screen
 brightness are in `WatchConfig.h`.
 
@@ -230,12 +290,16 @@ USB time is lost after a reset or power-off.
 | `KnobBoard.h`, `KnobBoard.cpp` | This board's hardware: display, backlight, touch, knob, haptic motor, pins |
 | `KnobPanelInit.c` | Panel start-up commands, from Waveshare's demo |
 | `esp_lcd_sh8601.c`, `.h` | Espressif's panel driver (Apache-2.0), from Waveshare's demo |
-| `WatchFace.h`, `LcarsStyle.h` | All six screens, their tap areas, and the LCARS design tokens (plain C++, also built on the PC) |
+| `WatchFace.h`, `LcarsStyle.h` | All the screens, their tap areas, and the LCARS design tokens (plain C++, also built on the PC) |
+| `SatTrack.h` | Starlink positions: compact elements, the per-satellite records, moving them to the current time, and the view from your location (plain C++) |
+| `SatService.h` | The Starlink background task: download, flash cache, SGP4 passes |
+| `Orbit.c`, `Orbit.h`, `CatalogCsv.h`, `CelestrakCA.h` | SGP4 wrapper, CelesTrak CSV parser and CelesTrak's root certificate, from projects/17b-starlink-tracker |
+| `Facts.h` | The Star Trek facts |
 | `SkyView.h` | Sky view geometry: projection, zoom and dragging (plain C++) |
 | `SkyPositions.h` | Sun, Moon and planet positions via Astronomy Engine, from project 17, plus the star rotation |
 | `SkyStars.h`, `sky_catalogue.py` | The stars, constellation figures and deep-sky objects, and the script that makes the header from the star data (see below) |
 | `SkySprites.h`, `images/sky/`, `sky_sprites.py` | The body pictures: the PNGs, the script that draws and converts them, and the generated header |
-| `fetch-astronomy.ps1` | Downloads the pinned Astronomy Engine into `.deps/` (used by the build and the tests) |
+| `fetch-deps.ps1` | Downloads the pinned Astronomy Engine and SGP4 into `.deps/` (used by the build and the tests) |
 | `Chrono.h`, `TinyFont.h` | Calendar maths and the small pixel font, unchanged from project 18 |
 | `tests.cpp`, `test.ps1` | PC tests and preview images |
 
@@ -246,7 +310,7 @@ USB time is lost after a reset or power-off.
 | Screen | 412 × 412, SPD2010 | 360 × 360, SH8601-compatible over QSPI |
 | Touch | SPD2010 | CST816 (I2C 0x15, SDA 11, SCL 12) |
 | Extra input | — | Knob: GPIO 8 and 7, one short pulse per click (zooms the sky, sets the timer; never changes screens) |
-| Screens | Two clock faces | Two clock faces, rotary menu, stopwatch, timer, sky map |
+| Screens | Two clock faces | Two clock faces, rotary menu, stopwatch, timer, sky map, Starlink, facts |
 | Haptics | — | DRV2605 motor driver (I2C 0x5A): buzzes when the timer ends |
 | Power button | PWR held for battery on and off | None (GPIO 7 is the knob here) |
 | Sending a frame | Whole frame in one transfer | 15 strips of 24 rows, through a small internal-RAM buffer |
@@ -274,7 +338,9 @@ projection, zoom and dragging, the Sun's position on a known date, that
 taps land on the menu items, buttons and planets drawn there, that the cached drawing
 matches the full drawing pixel for pixel on every screen, and that nothing but
 the ring is drawn near the edge of the round screen. It also checks the star
-positions against Astronomy Engine and the countdown timer. To also save preview
+positions against Astronomy Engine, the countdown timer, the Starlink
+positions against SGP4 (and the CSV parser, the view from the ground and the
+Earth's shadow), and that every fact can be drawn and fits the screen. To also save preview
 images:
 
 ```powershell
@@ -291,6 +357,11 @@ sky), `preview-sky-zoom.bmp` (60° looking south-south-east: Orion and Taurus),
 (5° on the Moon), and zoomed on deep-sky objects with their names:
 `preview-sky-orion.bmp` (the Orion Nebula), `preview-sky-andromeda.bmp` (the
 Andromeda Galaxy at its true size) and `preview-sky-cygnus.bmp` (Cygnus X-1).
+Three Starlink screens use made-up satellites in Starlink-like orbits (not
+real data) at 17:00 UTC: `preview-sats.bmp`, `preview-sats-track.bmp`
+(tracking one, zoomed to 30°) and `preview-sats-nodata.bmp`. Three facts
+screens: `preview-facts.bmp`, `preview-facts-short.bmp` and
+`preview-facts-long.bmp`.
 
 ## Sources
 
@@ -301,6 +372,11 @@ Andromeda Galaxy at its true size) and `preview-sky-cygnus.bmp` (Cygnus X-1).
 - [celestial_data](https://github.com/dieghernan/celestial_data), Copyright (c)
   2023 Olaf Frohn & Diego Hernangómez (BSD 3-Clause licence): the stars, star
   names, constellation lines and deep-sky objects.
+- [CelesTrak](https://celestrak.org/) (Dr T.S. Kelso): Starlink orbital
+  elements, downloaded by the board; see their
+  [usage policy](https://celestrak.org/usage-policy.php).
+- [SGP4 C port](https://github.com/aholinch/sgp4) by Aaron Holinch
+  (Unlicense), of David Vallado's SGP4, via projects/17b-starlink-tracker.
 - Wikipedia articles on each black hole (Sagittarius A*, Messier 87, Cygnus
   X-1, V404 Cygni, Gaia BH1, Gaia BH3, A0620-00): their positions.
 - [LCARS (Wikipedia)](https://en.wikipedia.org/wiki/LCARS): background on Michael Okuda's interface design.
